@@ -1,19 +1,18 @@
 import { describe, expect, it, vi } from "vitest";
-import type { QqBackendStatus } from "../../contract";
 import { DriverManager } from "./manager";
-import type { Driver } from "./types";
+import type { Driver, DriverStatus } from "./types";
 
 function fixture(id: string) {
-  let status: QqBackendStatus = { phase: "waiting-backend" };
+  let status: DriverStatus | null = { available: false };
   let active = false;
   const driver = {
     id,
     start: vi.fn(async () => { active = true; return status; }),
     getStatus: () => status,
-    stop: vi.fn(async () => { active = false; status = { phase: "waiting-backend" }; }),
-    quiesce: vi.fn(), invoke: vi.fn(),
+    stop: vi.fn(async () => { active = false; status = { available: false }; }),
+    quiesce: vi.fn(), invoke: vi.fn(), getCapabilities: () => [],
   } satisfies Driver;
-  return { driver, setStatus: (value: QqBackendStatus) => { status = value; }, isActive: () => active };
+  return { driver, setStatus: (value: DriverStatus | null) => { status = value; }, isActive: () => active };
 }
 
 describe("DriverManager", () => {
@@ -31,8 +30,8 @@ describe("DriverManager", () => {
     manager.register(f.driver);
     await Promise.all([manager.startDriver("one"), manager.startDriver("one")]);
     expect(f.driver.start).toHaveBeenCalledOnce();
-    f.setStatus({ phase: "running", selfId: "10001", connectionEpoch: 2 });
-    expect(await manager.startDriver("one")).toEqual({ phase: "running", selfId: "10001", connectionEpoch: 2 });
+    f.setStatus({ available: true, details: { revision: 2 } });
+    expect(await manager.startDriver("one")).toEqual({ available: true, details: { revision: 2 } });
     expect(f.driver.start).toHaveBeenCalledOnce();
     await Promise.all([manager.stopDriver("one"), manager.stopDriver("one")]);
     expect(f.isActive()).toBe(false);
@@ -66,7 +65,7 @@ describe("DriverManager", () => {
     let accepting = false;
     const trace: string[] = [];
     f.driver.start.mockImplementation(async () => {
-      trace.push("start"); accepting = true; return { phase: "waiting-backend" };
+      trace.push("start"); accepting = true; return { available: false };
     });
     f.driver.quiesce.mockImplementation(() => { trace.push("quiesce"); accepting = false; });
     f.driver.stop.mockImplementation(async () => { trace.push("stop"); });
@@ -104,7 +103,7 @@ describe("DriverManager", () => {
     const f = fixture("one");
     const other = fixture("two");
     let resources = 0;
-    f.driver.start.mockImplementation(async () => { resources++; return { phase: "waiting-backend" }; });
+    f.driver.start.mockImplementation(async () => { resources++; return { available: false }; });
     f.driver.stop.mockImplementation(async () => { resources--; });
     manager.register(f.driver);
     manager.register(other.driver);
@@ -129,11 +128,11 @@ describe("DriverManager", () => {
     let resources = 0;
     f.driver.start.mockImplementationOnce(async () => {
       trace.push("invalid start"); resources++;
-      return { phase: "running", selfId: "10001", connectionEpoch: -1 };
+      return null;
     }).mockImplementationOnce(async () => {
       trace.push("retry"); resources++;
       expect(resources).toBe(1);
-      return { phase: "waiting-backend" };
+      return { available: false };
     });
     f.driver.stop.mockImplementation(async () => {
       await Promise.resolve();
@@ -153,8 +152,8 @@ describe("DriverManager", () => {
     const f = fixture("one");
     let resources = 0;
     f.driver.start.mockImplementationOnce(async () => {
-      resources++; return { phase: "running", selfId: "10001", connectionEpoch: -1 };
-    }).mockImplementationOnce(async () => { resources++; return { phase: "waiting-backend" }; });
+      resources++; return null;
+    }).mockImplementationOnce(async () => { resources++; return { available: false }; });
     f.driver.stop.mockRejectedValueOnce(new Error("cleanup failed"))
       .mockImplementation(async () => { resources--; });
     manager.register(f.driver);
@@ -175,12 +174,12 @@ describe("DriverManager", () => {
     const f = fixture("one");
     manager.register(f.driver);
     await manager.startDriver("one");
-    f.setStatus({ phase: "running", selfId: "10001", connectionEpoch: -1 });
+    f.setStatus(null);
     await expect(manager.startDriver("one")).rejects.toThrow("Invalid driver startup status");
     expect(f.driver.stop).not.toHaveBeenCalled();
     expect(f.isActive()).toBe(true);
-    f.setStatus({ phase: "running", selfId: "10001", connectionEpoch: 2 });
-    expect(await manager.startDriver("one")).toMatchObject({ phase: "running", connectionEpoch: 2 });
+    f.setStatus({ available: true, details: { revision: 2 } });
+    expect(await manager.startDriver("one")).toMatchObject({ available: true, details: { revision: 2 } });
     expect(f.driver.start).toHaveBeenCalledOnce();
     await manager.disposeDriver("one");
   });

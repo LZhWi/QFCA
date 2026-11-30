@@ -1,0 +1,132 @@
+import { describe, expect, it, vi } from "vitest";
+import { DriverManager } from "../driver/manager";
+import { UnsupportedDriverOperationError, type Driver, type DriverOperation } from "../driver/types";
+import type { CapabilityDescriptor } from "./types";
+import { OperationRouter } from "./router";
+
+function synthetic(id: string, capabilityId: string) {
+  let connected = false, authorized = true, available = true, supported = true;
+  const validateInput = (input: unknown): input is { query: string } =>
+    typeof input === "object" && input !== null && typeof (input as { query?: unknown }).query === "string";
+  const descriptor = (): CapabilityDescriptor => ({ id: capabilityId, driverId: id, version: 1, supported, available, authorized,
+    operations: [{ name: "read", validateInput }] });
+  const driver = {
+    id, start: vi.fn(async () => { connected = true; return { available: connected }; }),
+    getStatus: () => ({ available: connected }), getCapabilities: vi.fn(() => [descriptor()]),
+    stop: vi.fn(async () => { connected = false; }), quiesce: vi.fn(),
+    invoke: vi.fn((operation: DriverOperation) => ({ driver: id, ...operation })),
+  } satisfies Driver;
+  return { driver, connect: (value: boolean) => { connected = value; }, authorize: (value: boolean) => { authorized = value; },
+    setAvailable: (value: boolean) => { available = value; }, support: (value: boolean) => { supported = value; } };
+}
+
+const input = { query: "hello" };
+const call = (capabilityId: string, driverId?: string) => ({ capabilityId, operation: "read", input, driverId });
+const error = (code: string) => ({ ok: false, error: { code } });
+
+describe("Capability registry and operation routing", () => {
+  it("registers distinct capabilities and routes the same operation name to the right driver", async () => {
+    const manager = new DriverManager(), router = new OperationRouter(manager);
+    const first = synthetic("first", "messaging"), second = synthetic("second", "social");
+    manager.register(first.driver); manager.register(second.driver);
+    expect(manager.capabilities.list()).toMatchObject([{ driverId: "first", supported: true, available: false, authorized: true },
+      { driverId: "second", supported: true, available: false, authorized: true }]);
+    await Promise.all([manager.startDriver("first"), manager.startDriver("second")]);
+    expect(manager.capabilities.list().map(c => c.available)).toEqual([true, true]);
+    expect(await router.invoke(call("social"))).toEqual({ ok: true, value: { driver: "second", capabilityId: "social", method: "read", payload: input } });
+    expect(first.driver.invoke).not.toHaveBeenCalled();
+    expect(await router.invoke(call("messaging"))).toMatchObject({ ok: true, value: { driver: "first" } });
+    expect(second.driver.invoke).toHaveBeenCalledOnce();
+  });
+
+  it("retains multiple providers without overwriting, rejects ambiguous operations, and supports explicit selection", async () => {
+    const manager = new DriverManager(), router = new OperationRouter(manager);
+    const first = synthetic("first", "account"), second = synthetic("second", "account");
+    manager.register(first.driver); manager.register(second.driver);
+    await Promise.all([manager.startDriver("first"), manager.startDriver("second")]);
+    expect(manager.capabilities.list("account").map(c => c.driverId)).toEqual(["first", "second"]);
+    expect(await router.invoke(call("account"))).toEqual(error("conflict"));
+    expect(first.driver.invoke).not.toHaveBeenCalled(); expect(second.driver.invoke).not.toHaveBeenCalled();
+    expect(await router.invoke(call("account", "second"))).toMatchObject({ ok: true, value: { driver: "second" } });
+    await manager.stopDriver("second");
+    // Never silently fail over to another account/provider, even if only one is connected.
+    expect(await router.invoke(call("account"))).toEqual(error("conflict"));
+    expect(await router.invoke(call("account", "second"))).toEqual(error("unavailable"));
+    await manager.disposeDriver("second");
+    expect(await router.invoke(call("account"))).toMatchObject({ ok: true, value: { driver: "first" } });
+  });
+
+  it("rejects duplicate capability ids within one driver without partial registration", () => {
+    const manager = new DriverManager();
+    const first = synthetic("first", "account");
+    const descriptors = first.driver.getCapabilities();
+    first.driver.getCapabilities.mockReturnValue([...descriptors, ...descriptors]);
+    expect(() => manager.register(first.driver)).toThrow("duplicate capability");
+    expect(manager.getDriver("first")).toBeUndefined();
+    expect(manager.capabilities.list()).toEqual([]);
+    first.driver.getCapabilities.mockReturnValue(descriptors);
+    manager.register(first.driver);
+    expect(() => manager.register(synthetic("first", "social").driver)).toThrow("Duplicate driver");
+    expect(manager.capabilities.list().map(c => c.id)).toEqual(["account"]);
+  });
+
+  it("rejects unsupported capability/operation, unauthorized and unavailable separately, without calling the driver", async () => {
+    const manager = new DriverManager(), router = new OperationRouter(manager);
+    const first = synthetic("first", "account"); manager.register(first.driver);
+    expect(await router.invoke(call("social"))).toEqual(error("unsupported"));
+    expect(await router.invoke({ ...call("account"), operation: "write" })).toEqual(error("unsupported"));
+    expect(await router.invoke(call("account", "unknown"))).toEqual(error("unsupported"));
+    expect(await router.invoke(call("account"))).toEqual(error("unavailable"));
+    await manager.startDriver("first");
+    first.support(false);
+    expect(await router.invoke(call("account"))).toEqual(error("unsupported"));
+    first.support(true); first.authorize(false);
+    expect(manager.capabilities.list("account")[0]).toMatchObject({ supported: true, available: true, authorized: false });
+    expect(await router.invoke(call("account"))).toEqual(error("unauthorized"));
+    first.authorize(true); first.setAvailable(false);
+    expect(await router.invoke(call("account"))).toEqual(error("unavailable"));
+    first.setAvailable(true);
+    expect(await router.invoke({ ...call("account"), input: { query: 1 } })).toEqual(error("invalid-input"));
+    expect(first.driver.invoke).not.toHaveBeenCalled();
+    expect(await router.invoke(call("account"))).toMatchObject({ ok: true });
+  });
+
+  it("reports a driver rejection without routing to another provider", async () => {
+    const manager = new DriverManager(), router = new OperationRouter(manager);
+    const first = synthetic("first", "account"), second = synthetic("second", "account");
+    manager.register(first.driver); manager.register(second.driver);
+    await Promise.all([manager.startDriver("first"), manager.startDriver("second")]);
+    first.driver.invoke.mockImplementationOnce(() => { throw new UnsupportedDriverOperationError(); });
+    expect(await router.invoke(call("account", "first"))).toEqual(error("unsupported"));
+    first.driver.invoke.mockImplementationOnce(() => { throw new Error("backend failed"); });
+    expect(await router.invoke(call("account", "first"))).toEqual(error("driver-error"));
+    expect(second.driver.invoke).not.toHaveBeenCalled();
+  });
+
+  it("reflects disconnect, reconnect and stop independently, including failed cleanup with a stale ready status", async () => {
+    const manager = new DriverManager(), router = new OperationRouter(manager);
+    const first = synthetic("first", "messaging"), second = synthetic("second", "social");
+    manager.register(first.driver); manager.register(second.driver);
+    await Promise.all([manager.startDriver("first"), manager.startDriver("second")]);
+    first.connect(false);
+    expect(manager.capabilities.list("messaging")[0]).toMatchObject({ supported: true, available: false, authorized: true });
+    expect(await router.invoke(call("messaging"))).toEqual(error("unavailable"));
+    expect(await router.invoke(call("social"))).toMatchObject({ ok: true });
+    first.connect(true);
+    expect(await router.invoke(call("messaging"))).toMatchObject({ ok: true });
+    first.driver.stop.mockRejectedValueOnce(new Error("cleanup failed"));
+    const stopping = manager.stopDriver("first");
+    expect(await router.invoke(call("messaging"))).toEqual(error("unavailable"));
+    await expect(stopping).rejects.toThrow("cleanup failed");
+    expect(first.driver.getStatus().available).toBe(true);
+    expect(await router.invoke(call("messaging"))).toEqual(error("unavailable"));
+    expect(await router.invoke(call("social"))).toMatchObject({ ok: true });
+    await manager.stopDriver("first");
+    first.connect(true); // Even a stale ready status cannot reopen a stopped driver.
+    expect(await router.invoke(call("messaging"))).toEqual(error("unavailable"));
+    await manager.startDriver("first");
+    expect(await router.invoke(call("messaging"))).toMatchObject({ ok: true });
+    expect(second.driver.start).toHaveBeenCalledOnce();
+    expect(second.driver.stop).not.toHaveBeenCalled();
+  });
+});
