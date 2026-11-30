@@ -18,10 +18,11 @@ export class OperationRouter {
 
   async invoke(request: OperationRequest): Promise<OperationResult> {
     const candidates = this.drivers.capabilities.list(request.capabilityId, request.driverId)
-      .filter(capability => capability.supported && capability.operations.some(operation => operation.name === request.operation));
+      .filter(capability => (capability.supported || capability.snapshotError) && capability.operations.some(operation => operation.name === request.operation));
     if (!candidates.length) return { ok: false, error: { code: "unsupported" } };
     if (candidates.length > 1) return { ok: false, error: { code: "conflict" } };
     const capability = candidates[0];
+    if (capability.snapshotError) return { ok: false, error: { code: "driver-error" } };
     if (!capability.authorized) return { ok: false, error: { code: "unauthorized" } };
     if (!capability.available) return { ok: false, error: { code: "unavailable" } };
     const operation = capability.operations.find(operation => operation.name === request.operation)!;

@@ -4,16 +4,22 @@ import type { CapabilityDescriptor } from "./types";
 interface Provider {
   driver: Driver;
   isAvailable: () => boolean;
+  lastValid: readonly CapabilityDescriptor[];
 }
 
-/** Query live driver snapshots rather than retaining stale connectivity/permission flags. */
+/** Retained ownership is not proof that a failed provider is ready or authorized. */
+export interface CapabilitySnapshot extends CapabilityDescriptor {
+  readonly snapshotError?: true;
+}
+
+/** Query live driver snapshots, retaining validated ownership if one provider fails. */
 export class CapabilityRegistry {
   private readonly providers = new Map<string, Provider>();
 
   register(driver: Driver, isAvailable: () => boolean): void {
     if (this.providers.has(driver.id)) throw new Error(`Duplicate capability provider: ${driver.id}`);
-    this.read(driver);
-    this.providers.set(driver.id, { driver, isAvailable });
+    const lastValid = this.read(driver);
+    this.providers.set(driver.id, { driver, isAvailable, lastValid });
   }
 
   unregister(driverId: string): void { this.providers.delete(driverId); }
@@ -30,17 +36,27 @@ export class CapabilityRegistry {
         operations.add(operation.name);
       }
     }
-    return capabilities;
+    return capabilities.map(capability => ({ ...capability, operations: capability.operations.map(operation => ({ ...operation })) }));
   }
 
-  list(capabilityId?: string, driverId?: string): CapabilityDescriptor[] {
-    const result: CapabilityDescriptor[] = [];
+  list(capabilityId?: string, driverId?: string): CapabilitySnapshot[] {
+    const result: CapabilitySnapshot[] = [];
     for (const [id, provider] of this.providers) {
       if (driverId !== undefined && id !== driverId) continue;
-      const available = provider.isAvailable();
-      for (const capability of this.read(provider.driver)) {
+      let available = false, snapshotError = false;
+      try {
+        available = provider.isAvailable();
+        provider.lastValid = this.read(provider.driver);
+      } catch {
+        // Keep the last validated provider/operation identities for conflict detection.
+        // Never reuse stale availability or authorization when a snapshot fails.
+        snapshotError = true;
+      }
+      for (const capability of provider.lastValid) {
         if (capabilityId !== undefined && capability.id !== capabilityId) continue;
-        result.push({ ...capability, available: capability.supported && capability.available && available,
+        result.push({ ...capability, available: !snapshotError && capability.supported && capability.available && available,
+          authorized: !snapshotError && capability.authorized,
+          ...(snapshotError ? { snapshotError: true as const } : {}),
           operations: capability.operations.map(operation => ({ ...operation })) });
       }
     }

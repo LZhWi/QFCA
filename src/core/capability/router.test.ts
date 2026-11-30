@@ -70,6 +70,63 @@ describe("Capability registry and operation routing", () => {
     expect(manager.capabilities.list().map(c => c.id)).toEqual(["account"]);
   });
 
+  it.each([false, true])("isolates an invalid capability snapshot while provider stopped=%s and recovers on a valid snapshot", async stopped => {
+    const manager = new DriverManager(), router = new OperationRouter(manager);
+    const healthy = synthetic("healthy", "messaging"), faulty = synthetic("faulty", "social");
+    manager.register(healthy.driver); manager.register(faulty.driver);
+    await Promise.all([manager.startDriver("healthy"), manager.startDriver("faulty")]);
+    const original = faulty.driver.getCapabilities.getMockImplementation()!;
+    const descriptors = faulty.driver.getCapabilities();
+    expect(manager.capabilities.list("social")[0]).toMatchObject({ available: true, authorized: true });
+    if (stopped) await manager.stopDriver("faulty");
+    faulty.driver.getCapabilities.mockReturnValue([...descriptors, ...descriptors]);
+    expect(await router.invoke(call("messaging"))).toMatchObject({ ok: true, value: { driver: "healthy" } });
+    expect(await router.invoke(call("messaging", "healthy"))).toMatchObject({ ok: true });
+    expect(manager.capabilities.list("social")).toMatchObject([{ driverId: "faulty", supported: true, available: false, authorized: false, snapshotError: true }]);
+    expect(await router.invoke(call("social"))).toEqual(error("driver-error"));
+    expect(await router.invoke(call("social", "faulty"))).toEqual(error("driver-error"));
+    expect(faulty.driver.invoke).not.toHaveBeenCalled();
+    faulty.driver.getCapabilities.mockImplementation(original);
+    faulty.authorize(false);
+    if (stopped) await manager.startDriver("faulty");
+    expect(await router.invoke(call("social"))).toEqual(error("unauthorized"));
+    faulty.authorize(true);
+    expect(await router.invoke(call("social"))).toMatchObject({ ok: true, value: { driver: "faulty" } });
+  });
+
+  it("keeps the last valid capability ownership on snapshot exceptions so conflicts cannot silently fail over", async () => {
+    const manager = new DriverManager(), router = new OperationRouter(manager);
+    const healthy = synthetic("healthy", "account"), faulty = synthetic("faulty", "account");
+    manager.register(healthy.driver); manager.register(faulty.driver);
+    await Promise.all([manager.startDriver("healthy"), manager.startDriver("faulty")]);
+    const descriptors = faulty.driver.getCapabilities();
+    faulty.driver.getCapabilities.mockReturnValue(descriptors);
+    expect(manager.capabilities.list("account")).toHaveLength(2);
+    // Mutating a driver-owned descriptor after a valid read must not corrupt the retained ownership.
+    descriptors[0] = { ...descriptors[0], id: "unvalidated" };
+    faulty.driver.getCapabilities.mockImplementation(() => { throw new Error("snapshot failed"); });
+    expect(await router.invoke(call("account"))).toEqual(error("conflict"));
+    expect(await router.invoke(call("account", "faulty"))).toEqual(error("driver-error"));
+    expect(await router.invoke(call("account", "healthy"))).toMatchObject({ ok: true });
+    expect(healthy.driver.invoke).toHaveBeenCalledOnce(); expect(faulty.driver.invoke).not.toHaveBeenCalled();
+    await manager.disposeDriver("faulty");
+    expect(await router.invoke(call("account"))).toMatchObject({ ok: true, value: { driver: "healthy" } });
+  });
+  it("does not assume a failed snapshot still reports an operation as unsupported", async () => {
+    const manager = new DriverManager(), router = new OperationRouter(manager);
+    const healthy = synthetic("healthy", "account"), faulty = synthetic("faulty", "account");
+    faulty.support(false);
+    manager.register(healthy.driver); manager.register(faulty.driver);
+    await Promise.all([manager.startDriver("healthy"), manager.startDriver("faulty")]);
+    expect(await router.invoke(call("account"))).toMatchObject({ ok: true, value: { driver: "healthy" } });
+    const original = faulty.driver.getCapabilities.getMockImplementation()!;
+    faulty.driver.getCapabilities.mockImplementation(() => { throw new Error("snapshot failed"); });
+    expect(await router.invoke(call("account"))).toEqual(error("conflict"));
+    expect(await router.invoke(call("account", "faulty"))).toEqual(error("driver-error"));
+    expect(healthy.driver.invoke).toHaveBeenCalledOnce();
+    faulty.driver.getCapabilities.mockImplementation(original);
+    expect(await router.invoke(call("account"))).toMatchObject({ ok: true, value: { driver: "healthy" } });
+  });
   it("rejects unsupported capability/operation, unauthorized and unavailable separately, without calling the driver", async () => {
     const manager = new DriverManager(), router = new OperationRouter(manager);
     const first = synthetic("first", "account"); manager.register(first.driver);
