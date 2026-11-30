@@ -94,14 +94,15 @@ export class DriverManager {
   }
 
   /** Route dispatch refreshes the selected capability and lifecycle after input validation. */
-  invokeAvailable(id: string, operation: DriverOperation): unknown {
+  invokeAvailable(id: string, operation: DriverOperation, validatedVersion: number): unknown {
     const entry = this.entries.get(id);
     if (!entry || !this.acceptsOperations(entry)) throw new DriverUnavailableError();
     const invoke = entry.driver.invoke;
     // Refresh only the previously selected provider; do not reroute on a state change.
     const [capability] = this.registry.list(operation.capabilityId, id);
     if (capability?.snapshotError) throw new Error("Invalid driver capability snapshot");
-    if (!capability?.supported || !capability.operations.some(descriptor => descriptor.name === operation.method)) {
+    if (!capability?.supported || capability.version !== validatedVersion
+      || !capability.operations.some(descriptor => descriptor.name === operation.method)) {
       throw new UnsupportedDriverOperationError();
     }
     if (!capability.authorized) throw new DriverUnauthorizedError();

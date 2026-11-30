@@ -45,7 +45,7 @@ export class OperationRouter {
       return { ok: false, error: { code: "driver-error" } };
     }
     try {
-      const value = await this.drivers.invokeAvailable(capability.driverId, { capabilityId: capability.id, method: operation.name, payload: snapshot.input });
+      const value = await this.drivers.invokeAvailable(capability.driverId, { capabilityId: capability.id, method: operation.name, payload: snapshot.input }, capability.version);
       return { ok: true, value };
     } catch (error) {
       if (error instanceof DriverUnavailableError) return { ok: false, error: { code: "unavailable" } };

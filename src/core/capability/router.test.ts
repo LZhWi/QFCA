@@ -177,6 +177,42 @@ describe("Capability registry and operation routing", () => {
     expect(await router.invoke(call("account"))).toEqual(error(transition === "operation-removed" ? "unsupported" : "driver-error"));
     expect(first.driver.invoke).not.toHaveBeenCalled();
   });
+  it("requires the validated capability version to remain current at dispatch", async () => {
+    const manager = new DriverManager(), router = new OperationRouter(manager);
+    const first = synthetic("first", "account");
+    const descriptor = first.driver.getCapabilities()[0];
+    const validateV2 = vi.fn((value: unknown) => typeof value === "number");
+    const validateV1 = vi.fn((value: unknown) => {
+      first.driver.getCapabilities.mockReturnValue([{ ...descriptor, version: 2, operations: [{ name: "read", validateInput: validateV2 }] }]);
+      return typeof value === "string";
+    });
+    first.driver.getCapabilities.mockReturnValue([{ ...descriptor, operations: [{ name: "read", validateInput: validateV1 }] }]);
+    manager.register(first.driver);
+    await manager.startDriver("first");
+    expect(await router.invoke({ ...call("account"), input: "query" })).toEqual(error("unsupported"));
+    expect(validateV1).toHaveBeenCalledOnce(); expect(validateV2).not.toHaveBeenCalled();
+    expect(first.driver.invoke).not.toHaveBeenCalled();
+    expect(await router.invoke({ ...call("account"), input: 1 })).toMatchObject({ ok: true, value: { payload: 1 } });
+    expect(validateV2).toHaveBeenCalledOnce(); expect(first.driver.invoke).toHaveBeenCalledOnce();
+  });
+
+  it("checks connection status after the final capability snapshot is read", async () => {
+    const manager = new DriverManager(), router = new OperationRouter(manager);
+    const first = synthetic("first", "account");
+    manager.register(first.driver);
+    await manager.startDriver("first");
+    const getCapabilities = first.driver.getCapabilities.getMockImplementation()!;
+    let reads = 0;
+    first.driver.getCapabilities.mockImplementation(() => {
+      if (++reads === 2) first.connect(false);
+      return getCapabilities();
+    });
+    expect(await router.invoke(call("account"))).toEqual(error("unavailable"));
+    expect(first.driver.invoke).not.toHaveBeenCalled();
+    first.connect(true);
+    expect(await router.invoke(call("account"))).toMatchObject({ ok: true });
+    expect(first.driver.invoke).toHaveBeenCalledOnce();
+  });
   it("honors a stop requested while refreshing status at dispatch", async () => {
     const manager = new DriverManager(), router = new OperationRouter(manager);
     const first = synthetic("first", "account");

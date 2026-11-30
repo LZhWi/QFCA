@@ -55,8 +55,9 @@ export class CapabilityRegistry {
       if (driverId !== undefined && id !== driverId) continue;
       let available = false, snapshotError = false;
       try {
-        available = provider.isAvailable();
         provider.lastValid = this.read(provider.driver);
+        // Refresh connection status after reading the capability snapshot.
+        available = provider.isAvailable();
       } catch {
         // Keep the last validated provider/operation identities for conflict detection.
         // Never reuse stale availability or authorization when a snapshot fails.

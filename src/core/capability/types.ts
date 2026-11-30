@@ -5,6 +5,7 @@ export interface OperationDescriptor {
 
 export interface CapabilityDescriptor {
   readonly id: string;
+  /** Change the version whenever an operation input contract changes. */
   readonly version: number;
   readonly driverId: string;
   /** Implemented by this provider, independent of connectivity. */
