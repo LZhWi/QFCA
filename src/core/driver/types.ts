@@ -17,6 +17,7 @@ export function isDriverStatus(value: unknown): value is DriverStatus {
 
 export class UnsupportedDriverOperationError extends Error {}
 export class DriverUnavailableError extends Error {}
+export class DriverUnauthorizedError extends Error {}
 
 export interface Driver {
   readonly id: string;

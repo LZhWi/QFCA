@@ -1,5 +1,5 @@
 import { CapabilityRegistry } from "../capability/registry";
-import { DriverUnavailableError, isDriverStatus, type Driver, type DriverOperation, type DriverStatus } from "./types";
+import { DriverUnavailableError, DriverUnauthorizedError, UnsupportedDriverOperationError, isDriverStatus, type Driver, type DriverOperation, type DriverStatus } from "./types";
 
 interface Entry {
   driver: Driver;
@@ -93,12 +93,19 @@ export class DriverManager {
     this.registry.unregister(id);
   }
 
-  /** Route dispatch rechecks readiness after operation validation. */
+  /** Route dispatch refreshes the selected capability and lifecycle after input validation. */
   invokeAvailable(id: string, operation: DriverOperation): unknown {
     const entry = this.entries.get(id);
     if (!entry || !this.acceptsOperations(entry)) throw new DriverUnavailableError();
     const invoke = entry.driver.invoke;
-    if (!this.isAvailable(entry)) throw new DriverUnavailableError();
+    // Refresh only the previously selected provider; do not reroute on a state change.
+    const [capability] = this.registry.list(operation.capabilityId, id);
+    if (capability?.snapshotError) throw new Error("Invalid driver capability snapshot");
+    if (!capability?.supported || !capability.operations.some(descriptor => descriptor.name === operation.method)) {
+      throw new UnsupportedDriverOperationError();
+    }
+    if (!capability.authorized) throw new DriverUnauthorizedError();
+    if (!capability.available || !this.acceptsOperations(entry)) throw new DriverUnavailableError();
     return Reflect.apply(invoke, entry.driver, [operation]);
   }
 

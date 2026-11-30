@@ -1,5 +1,5 @@
 import type { DriverManager } from "../driver/manager";
-import { DriverUnavailableError, UnsupportedDriverOperationError } from "../driver/types";
+import { DriverUnavailableError, DriverUnauthorizedError, UnsupportedDriverOperationError } from "../driver/types";
 
 export interface OperationRequest {
   capabilityId: string;
@@ -49,6 +49,7 @@ export class OperationRouter {
       return { ok: true, value };
     } catch (error) {
       if (error instanceof DriverUnavailableError) return { ok: false, error: { code: "unavailable" } };
+      if (error instanceof DriverUnauthorizedError) return { ok: false, error: { code: "unauthorized" } };
       return { ok: false, error: { code: error instanceof UnsupportedDriverOperationError ? "unsupported" : "driver-error" } };
     }
   }

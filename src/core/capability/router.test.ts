@@ -137,6 +137,46 @@ describe("Capability registry and operation routing", () => {
     expect(first.driver.invoke).not.toHaveBeenCalled();
     expect(await router.invoke(call("messaging"))).toMatchObject({ ok: true, value: { driver: "second" } });
   });
+  it.each([
+    ["authorized", "unauthorized"], ["available", "unavailable"], ["supported", "unsupported"],
+  ] as const)("requires the selected capability to remain %s at dispatch", async (flag, code) => {
+    const manager = new DriverManager(), router = new OperationRouter(manager);
+    const first = synthetic("first", "account"), second = synthetic("second", "account");
+    second.support(false);
+    const getCapabilities = first.driver.getCapabilities.getMockImplementation()!;
+    const validateInput = vi.fn(() => {
+      if (flag === "authorized") first.authorize(false);
+      else if (flag === "available") first.setAvailable(false);
+      else first.support(false);
+      second.support(true);
+      return true;
+    });
+    first.driver.getCapabilities.mockImplementation(() => getCapabilities().map(descriptor => ({
+      ...descriptor, operations: [{ name: "read", validateInput }],
+    })));
+    manager.register(first.driver); manager.register(second.driver);
+    await Promise.all([manager.startDriver("first"), manager.startDriver("second")]);
+    expect(await router.invoke(call("account"))).toEqual(error(code));
+    expect(validateInput).toHaveBeenCalledOnce();
+    expect(first.driver.invoke).not.toHaveBeenCalled(); expect(second.driver.invoke).not.toHaveBeenCalled();
+    expect(await router.invoke(call("account", "second"))).toMatchObject({ ok: true, value: { driver: "second" } });
+  });
+
+  it.each(["operation-removed", "snapshot-error"] as const)("rejects a selected capability with %s at dispatch", async transition => {
+    const manager = new DriverManager(), router = new OperationRouter(manager);
+    const first = synthetic("first", "account");
+    const descriptor = first.driver.getCapabilities()[0];
+    const validateInput = vi.fn(() => {
+      if (transition === "operation-removed") first.driver.getCapabilities.mockReturnValue([{ ...descriptor, operations: [] }]);
+      else first.driver.getCapabilities.mockImplementation(() => { throw new Error("snapshot failed"); });
+      return true;
+    });
+    first.driver.getCapabilities.mockReturnValue([{ ...descriptor, operations: [{ name: "read", validateInput }] }]);
+    manager.register(first.driver);
+    await manager.startDriver("first");
+    expect(await router.invoke(call("account"))).toEqual(error(transition === "operation-removed" ? "unsupported" : "driver-error"));
+    expect(first.driver.invoke).not.toHaveBeenCalled();
+  });
   it("honors a stop requested while refreshing status at dispatch", async () => {
     const manager = new DriverManager(), router = new OperationRouter(manager);
     const first = synthetic("first", "account");
