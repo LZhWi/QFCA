@@ -56,6 +56,48 @@ describe("Capability registry and operation routing", () => {
     expect(await router.invoke(call("account"))).toMatchObject({ ok: true, value: { driver: "first" } });
   });
 
+  it("reads the request operation once when checking multiple providers for conflicts", async () => {
+    const manager = new DriverManager(), router = new OperationRouter(manager);
+    const first = synthetic("first", "account"), second = synthetic("second", "account");
+    manager.register(first.driver); manager.register(second.driver);
+    await Promise.all([manager.startDriver("first"), manager.startDriver("second")]);
+    const operation = vi.fn(() => "read");
+    const request = { ...call("account"), get operation() { return operation(); } };
+    expect(await router.invoke(request)).toEqual(error("conflict"));
+    expect(operation).toHaveBeenCalledOnce();
+    expect(first.driver.invoke).not.toHaveBeenCalled(); expect(second.driver.invoke).not.toHaveBeenCalled();
+  });
+
+  it("dispatches the same captured input that the validator inspected", async () => {
+    const manager = new DriverManager(), router = new OperationRouter(manager);
+    const first = synthetic("first", "account");
+    const descriptor = first.driver.getCapabilities()[0];
+    const validated = vi.fn((_value: unknown) => true);
+    first.driver.getCapabilities.mockReturnValue([{ ...descriptor, operations: [{ name: "read", validateInput: validated }] }]);
+    manager.register(first.driver);
+    await manager.startDriver("first");
+    const getInput = vi.fn(() => ({ query: "hello" }));
+    const getOperation = vi.fn(() => "read");
+    const getCapability = vi.fn(() => "account");
+    const getDriver = vi.fn(() => "first");
+    const request = { get input() { return getInput(); }, get operation() { return getOperation(); },
+      get capabilityId() { return getCapability(); }, get driverId() { return getDriver(); } };
+    expect(await router.invoke(request)).toMatchObject({ ok: true });
+    expect(getInput).toHaveBeenCalledOnce(); expect(getOperation).toHaveBeenCalledOnce();
+    expect(getCapability).toHaveBeenCalledOnce(); expect(getDriver).toHaveBeenCalledOnce();
+    expect(validated).toHaveBeenCalledOnce(); expect(first.driver.invoke).toHaveBeenCalledOnce();
+    expect(first.driver.invoke.mock.calls[0][0].payload).toBe(validated.mock.calls[0][0]);
+  });
+
+  it("returns invalid-input if a request field cannot be read", async () => {
+    const manager = new DriverManager(), router = new OperationRouter(manager);
+    const first = synthetic("first", "account");
+    manager.register(first.driver);
+    await manager.startDriver("first");
+    const request = { ...call("account"), get operation(): string { throw new Error("invalid request field"); } };
+    expect(await router.invoke(request)).toEqual(error("invalid-input"));
+    expect(first.driver.invoke).not.toHaveBeenCalled();
+  });
   it("rejects duplicate capability ids within one driver without partial registration", () => {
     const manager = new DriverManager();
     const first = synthetic("first", "account");
