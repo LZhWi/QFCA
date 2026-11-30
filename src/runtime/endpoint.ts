@@ -98,7 +98,7 @@ export class QqProtocolEndpoint {
           }
           case "quiesce": {
             if (!this.drivers.getDriver(ONEBOT_DRIVER_ID)) { this.respond(request, "not-initialized"); return; }
-            this.drivers.quiesceDriver(ONEBOT_DRIVER_ID); payload = {}; break;
+            await this.drivers.quiesceDriver(ONEBOT_DRIVER_ID); payload = {}; break;
           }
           case "stop": {
             this.started = false;

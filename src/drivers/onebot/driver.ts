@@ -13,17 +13,21 @@ export class OneBotDriver implements Driver {
   readonly id = ONEBOT_DRIVER_ID;
   private readonly session: Session;
   private status: QqBackendStatus = { phase: "waiting-backend" };
+  private statusRevision = 0;
 
   constructor(options: QqSessionOptions, factory: SessionFactory = (value) => new QqOneBotSession(value)) {
     this.session = factory({ ...options, onStatus: (status) => {
       this.status = structuredClone(status);
+      this.statusRevision++;
       options.onStatus?.(status);
     } });
   }
 
   async start(): Promise<QqBackendStatus> {
+    const revision = this.statusRevision;
     const status = await this.session.start();
-    this.status = structuredClone(status);
+    // A newer status event may arrive before the startup snapshot resolves.
+    if (revision === this.statusRevision) this.status = structuredClone(status);
     return status;
   }
 

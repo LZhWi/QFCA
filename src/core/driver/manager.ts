@@ -36,7 +36,12 @@ export class DriverManager {
     return next;
   }
 
-  quiesceDriver(id: string): void { this.entry(id).driver.quiesce(); }
+  quiesceDriver(id: string): Promise<void> {
+    const entry = this.entry(id);
+    const next = entry.lifecycle.then(() => entry.driver.quiesce());
+    entry.lifecycle = next.catch(() => undefined);
+    return next;
+  }
 
   stopDriver(id: string): Promise<void> {
     const entry = this.entry(id);

@@ -10,6 +10,30 @@ function request<K extends QqMethod>(method: K, payload: QqRequestPayloads[K], i
 const initialize = { config: { configRevision: 0, listen: { host: "127.0.0.1", port: 3001 }, expectedSelfId: "10001",
   allowedPrivateUserIds: ["10002"], allowedGroupIds: [], groupRequireMention: true }, credentials: { accessToken: "secret" } };
 describe("QqProtocolEndpoint", () => {
+  it.each([
+    [{ phase: "waiting-backend" }, { phase: "running", selfId: "10001", connectionEpoch: 2 }],
+    [{ phase: "running", selfId: "10001", connectionEpoch: 2 }, { phase: "waiting-backend" }],
+    [{ phase: "running", selfId: "10001", connectionEpoch: 2 }, undefined],
+  ] satisfies [QqBackendStatus, QqBackendStatus | undefined][])("preserves a newer status during start or uses the snapshot without an event: %j, %j", async (snapshot, newer) => {
+    const output: QqEnvelope[] = [];
+    let startCount = 0;
+    const endpoint = new QqProtocolEndpoint((value) => output.push(value), (options) => ({
+      start: async () => {
+        startCount++;
+        if (newer) options.onStatus?.(newer);
+        return snapshot;
+      },
+      stop: async () => undefined, quiesce: () => undefined, send: vi.fn(),
+    }));
+    await endpoint.receive(request("hello", {}));
+    await endpoint.receive(request("initialize", initialize));
+    await endpoint.receive(request("start", {}, "first"));
+    expect(output.at(-1)).toMatchObject({ responseTo: "first", ok: true, payload: snapshot });
+    await endpoint.receive(request("start", {}, "again"));
+    expect(output.at(-1)).toMatchObject({ responseTo: "again", ok: true, payload: newer ?? snapshot });
+    expect(startCount).toBe(1);
+    await endpoint.close();
+  });
   it("keeps lifecycle responses, current backend status and stop notifications across driver routing", async () => {
     const output: QqEnvelope[] = [];
     const start = vi.fn(async () => ({ phase: "waiting-backend" as const })).mockRejectedValueOnce(new Error("bind failed"));

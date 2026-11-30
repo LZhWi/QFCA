@@ -60,6 +60,26 @@ describe("DriverManager", () => {
     await manager.stopDriver("two");
   });
 
+  it("quiesces after a queued start rather than reopening inbound reception", async () => {
+    const manager = new DriverManager();
+    const f = fixture("one");
+    let accepting = false;
+    const trace: string[] = [];
+    f.driver.start.mockImplementation(async () => {
+      trace.push("start"); accepting = true; return { phase: "waiting-backend" };
+    });
+    f.driver.quiesce.mockImplementation(() => { trace.push("quiesce"); accepting = false; });
+    f.driver.stop.mockImplementation(async () => { trace.push("stop"); });
+    manager.register(f.driver);
+    const started = manager.startDriver("one");
+    const quiesced = manager.quiesceDriver("one");
+    await Promise.all([started, quiesced]);
+    expect(trace).toEqual(["start", "quiesce"]);
+    expect(accepting).toBe(false);
+    await manager.stopDriver("one");
+    expect(trace).toEqual(["start", "quiesce", "stop"]);
+  });
+
   it("propagates a failed stop and permits cleanup to be retried", async () => {
     const manager = new DriverManager();
     const f = fixture("one");
