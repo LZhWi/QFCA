@@ -6,7 +6,7 @@ import {
 import { TEXT_CAPABILITIES } from "./session";
 import { DriverManager } from "../core/driver/manager";
 import { UnsupportedDriverOperationError } from "../core/driver/types";
-import { OneBotDriver, ONEBOT_DRIVER_ID, type SessionFactory } from "../drivers/onebot/driver";
+import { OneBotDriver, ONEBOT_DRIVER_ID, legacyStatus, oneBotOperation, type SessionFactory } from "../drivers/onebot/driver";
 
 // package metadata is copied into the signed payload. A rehearsal version is
 // explicit and never silently derived by stripping the development suffix.
@@ -82,14 +82,14 @@ export class QqProtocolEndpoint {
           }
           case "start": {
             if (!this.drivers.getDriver(ONEBOT_DRIVER_ID)) { this.respond(request, "not-initialized"); return; }
-            payload = await this.drivers.startDriver(ONEBOT_DRIVER_ID);
+            payload = legacyStatus(await this.drivers.startDriver(ONEBOT_DRIVER_ID));
             this.started = true;
             break;
           }
           case "send":
           case "mediaBeginUpload": case "mediaWrite": case "mediaRead": case "mediaRelease": {
             if (!this.started) { this.respond(request, "not-running"); return; }
-            try { payload = await this.drivers.invoke(ONEBOT_DRIVER_ID, request); }
+            try { payload = await this.drivers.invoke(ONEBOT_DRIVER_ID, oneBotOperation(request)); }
             catch (error) {
               if (!(error instanceof UnsupportedDriverOperationError)) throw error;
               this.respond(request, "invalid-request"); return;
