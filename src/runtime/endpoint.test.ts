@@ -10,6 +10,29 @@ function request<K extends QqMethod>(method: K, payload: QqRequestPayloads[K], i
 const initialize = { config: { configRevision: 0, listen: { host: "127.0.0.1", port: 3001 }, expectedSelfId: "10001",
   allowedPrivateUserIds: ["10002"], allowedGroupIds: [], groupRequireMention: true }, credentials: { accessToken: "secret" } };
 describe("QqProtocolEndpoint", () => {
+  it("rejects an invalid startup snapshot without marking the driver or endpoint started, then permits retry", async () => {
+    const output: QqEnvelope[] = [];
+    const start = vi.fn<() => Promise<QqBackendStatus>>()
+      .mockResolvedValueOnce({ phase: "running", selfId: "10001", connectionEpoch: -1 })
+      .mockResolvedValueOnce({ phase: "running", selfId: "10001", connectionEpoch: 2 });
+    const send = vi.fn();
+    const endpoint = new QqProtocolEndpoint((value) => output.push(value), () => ({
+      start, stop: async () => undefined, quiesce: () => undefined, send,
+    }));
+    await endpoint.receive(request("hello", {}));
+    await endpoint.receive(request("initialize", initialize));
+    await endpoint.receive(request("start", {}, "invalid"));
+    expect(output.at(-1)).toMatchObject({ responseTo: "invalid", ok: false, error: { code: "internal" } });
+    await endpoint.receive(request("send", { operationId: "op", runtimeEpoch: 5, connectionEpoch: 1,
+      selfId: "10001", conversation: { type: "private", peerId: "10002" }, parts: [{ kind: "text", text: "hi" }] }));
+    const sendResponse = output.at(-1);
+    await endpoint.receive(request("start", {}, "retry"));
+    expect(output.at(-1)).toMatchObject({ responseTo: "retry", ok: true, payload: { phase: "running", selfId: "10001", connectionEpoch: 2 } });
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(sendResponse).toMatchObject({ ok: false, error: { code: "not-running" } });
+    expect(send).not.toHaveBeenCalled();
+    await endpoint.close();
+  });
   it.each([
     [{ phase: "waiting-backend" }, { phase: "running", selfId: "10001", connectionEpoch: 2 }],
     [{ phase: "running", selfId: "10001", connectionEpoch: 2 }, { phase: "waiting-backend" }],

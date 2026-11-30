@@ -1,9 +1,9 @@
-import type { QqBackendStatus } from "../../contract";
+import { validateResponsePayload, type QqBackendStatus } from "../../contract";
 import type { Driver, DriverOperation } from "./types";
 
 interface Entry {
   driver: Driver;
-  started: boolean;
+  state: "stopped" | "started" | "cleanup-pending";
   lifecycle: Promise<unknown>;
 }
 
@@ -13,7 +13,7 @@ export class DriverManager {
 
   register(driver: Driver): void {
     if (this.entries.has(driver.id)) throw new Error(`Duplicate driver: ${driver.id}`);
-    this.entries.set(driver.id, { driver, started: false, lifecycle: Promise.resolve() });
+    this.entries.set(driver.id, { driver, state: "stopped", lifecycle: Promise.resolve() });
   }
 
   getDriver(id: string): Driver | undefined { return this.entries.get(id)?.driver; }
@@ -27,9 +27,10 @@ export class DriverManager {
   startDriver(id: string): Promise<QqBackendStatus> {
     const entry = this.entry(id);
     const next = entry.lifecycle.then(async () => {
-      if (entry.started) return entry.driver.getStatus();
-      const status = await entry.driver.start();
-      entry.started = true;
+      if (entry.state === "cleanup-pending") throw new Error("Driver cleanup pending");
+      const status = entry.state === "started" ? entry.driver.getStatus() : await entry.driver.start();
+      if (!validateResponsePayload("start", status)) throw new Error("Invalid driver startup status");
+      entry.state = "started";
       return status;
     });
     entry.lifecycle = next.catch(() => undefined);
@@ -45,10 +46,11 @@ export class DriverManager {
 
   stopDriver(id: string): Promise<void> {
     const entry = this.entry(id);
-    const next = entry.lifecycle.then(() => {
-      entry.started = false;
+    const next = entry.lifecycle.then(async () => {
+      entry.state = "cleanup-pending";
       // Preserve driver-specific cleanup/notifications even before start or on repeat stop.
-      return entry.driver.stop();
+      await entry.driver.stop();
+      entry.state = "stopped";
     });
     entry.lifecycle = next.catch(() => undefined);
     return next;

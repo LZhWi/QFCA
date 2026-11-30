@@ -88,7 +88,37 @@ describe("DriverManager", () => {
     f.driver.stop.mockRejectedValueOnce(new Error("stop failed"));
     await expect(manager.stopDriver("one")).rejects.toThrow("stop failed");
     expect(f.isActive()).toBe(true);
+    await expect(manager.startDriver("one")).rejects.toThrow("cleanup");
+    expect(f.driver.start).toHaveBeenCalledOnce();
     await manager.stopDriver("one");
     expect(f.isActive()).toBe(false);
+    await manager.startDriver("one");
+    expect(f.isActive()).toBe(true);
+    expect(f.driver.start).toHaveBeenCalledTimes(2);
+    await manager.disposeDriver("one");
+    expect(f.isActive()).toBe(false);
+  });
+
+  it("does not restart a driver with resources left by a failed disposal", async () => {
+    const manager = new DriverManager();
+    const f = fixture("one");
+    const other = fixture("two");
+    let resources = 0;
+    f.driver.start.mockImplementation(async () => { resources++; return { phase: "waiting-backend" }; });
+    f.driver.stop.mockImplementation(async () => { resources--; });
+    manager.register(f.driver);
+    manager.register(other.driver);
+    await manager.startDriver("one");
+    f.driver.stop.mockRejectedValueOnce(new Error("stop failed"));
+    await expect(manager.disposeDriver("one")).rejects.toThrow("stop failed");
+    expect(manager.getDriver("one")).toBe(f.driver);
+    await expect(manager.startDriver("one")).rejects.toThrow("cleanup");
+    expect(resources).toBe(1);
+    await manager.startDriver("two");
+    expect(other.isActive()).toBe(true);
+    await manager.disposeDriver("one");
+    expect(resources).toBe(0);
+    expect(manager.getDriver("one")).toBeUndefined();
+    await manager.disposeDriver("two");
   });
 });
