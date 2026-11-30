@@ -1,5 +1,5 @@
 import type { DriverManager } from "../driver/manager";
-import { UnsupportedDriverOperationError } from "../driver/types";
+import { DriverUnavailableError, UnsupportedDriverOperationError } from "../driver/types";
 
 export interface OperationRequest {
   capabilityId: string;
@@ -25,6 +25,11 @@ export class OperationRouter {
     } catch {
       return { ok: false, error: { code: "invalid-input" } };
     }
+    if (typeof snapshot.capabilityId !== "string" || !snapshot.capabilityId.trim()
+      || typeof snapshot.operation !== "string" || !snapshot.operation.trim()
+      || (snapshot.driverId !== undefined && (typeof snapshot.driverId !== "string" || !snapshot.driverId.trim()))) {
+      return { ok: false, error: { code: "invalid-input" } };
+    }
     const candidates = this.drivers.capabilities.list(snapshot.capabilityId, snapshot.driverId)
       .filter(capability => (capability.supported || capability.snapshotError) && capability.operations.some(operation => operation.name === snapshot.operation));
     if (!candidates.length) return { ok: false, error: { code: "unsupported" } };
@@ -40,9 +45,10 @@ export class OperationRouter {
       return { ok: false, error: { code: "driver-error" } };
     }
     try {
-      const value = await this.drivers.invoke(capability.driverId, { capabilityId: capability.id, method: operation.name, payload: snapshot.input });
+      const value = await this.drivers.invokeAvailable(capability.driverId, { capabilityId: capability.id, method: operation.name, payload: snapshot.input });
       return { ok: true, value };
     } catch (error) {
+      if (error instanceof DriverUnavailableError) return { ok: false, error: { code: "unavailable" } };
       return { ok: false, error: { code: error instanceof UnsupportedDriverOperationError ? "unsupported" : "driver-error" } };
     }
   }

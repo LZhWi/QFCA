@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { DriverManager } from "../driver/manager";
 import { UnsupportedDriverOperationError, type Driver, type DriverOperation } from "../driver/types";
 import type { CapabilityDescriptor } from "./types";
-import { OperationRouter } from "./router";
+import { OperationRouter, type OperationRequest } from "./router";
 
 function synthetic(id: string, capabilityId: string) {
   let connected = false, authorized = true, available = true, supported = true;
@@ -97,6 +97,62 @@ describe("Capability registry and operation routing", () => {
     const request = { ...call("account"), get operation(): string { throw new Error("invalid request field"); } };
     expect(await router.invoke(request)).toEqual(error("invalid-input"));
     expect(first.driver.invoke).not.toHaveBeenCalled();
+  });
+  it("rejects malformed request selectors before consulting any capability provider", async () => {
+    const manager = new DriverManager(), router = new OperationRouter(manager);
+    const first = synthetic("first", "account");
+    manager.register(first.driver);
+    await manager.startDriver("first");
+    first.driver.getCapabilities.mockClear();
+    const invalid = [
+      { operation: "read", input }, { capabilityId: "account", input },
+      { ...call("account"), capabilityId: 1 }, { ...call("account"), capabilityId: "" },
+      { ...call("account"), operation: null }, { ...call("account"), operation: " " },
+      { ...call("account"), driverId: null }, { ...call("account"), driverId: "" },
+    ];
+    for (const request of invalid) {
+      expect(await router.invoke(request as unknown as OperationRequest)).toEqual(error("invalid-input"));
+    }
+    expect(first.driver.getCapabilities).not.toHaveBeenCalled();
+    expect(first.driver.invoke).not.toHaveBeenCalled();
+    expect(await router.invoke(call("account"))).toMatchObject({ ok: true });
+  });
+
+  it.each(["stop", "disconnect"] as const)("rechecks driver availability at dispatch after validation observes %s", async transition => {
+    const manager = new DriverManager(), router = new OperationRouter(manager);
+    const first = synthetic("first", "account"), second = synthetic("second", "messaging");
+    const descriptor = first.driver.getCapabilities()[0];
+    let stopping: Promise<void> | undefined;
+    const validateInput = vi.fn(() => {
+      if (transition === "stop") stopping = manager.stopDriver("first");
+      else first.connect(false);
+      return true;
+    });
+    first.driver.getCapabilities.mockReturnValue([{ ...descriptor, operations: [{ name: "read", validateInput }] }]);
+    manager.register(first.driver); manager.register(second.driver);
+    await Promise.all([manager.startDriver("first"), manager.startDriver("second")]);
+    expect(await router.invoke(call("account"))).toEqual(error("unavailable"));
+    await stopping;
+    expect(validateInput).toHaveBeenCalledOnce();
+    expect(first.driver.invoke).not.toHaveBeenCalled();
+    expect(await router.invoke(call("messaging"))).toMatchObject({ ok: true, value: { driver: "second" } });
+  });
+  it("honors a stop requested while refreshing status at dispatch", async () => {
+    const manager = new DriverManager(), router = new OperationRouter(manager);
+    const first = synthetic("first", "account");
+    manager.register(first.driver);
+    await manager.startDriver("first");
+    const getStatus = first.driver.getStatus;
+    let reads = 0, stopping: Promise<void> | undefined;
+    vi.spyOn(first.driver, "getStatus").mockImplementation(() => {
+      const status = getStatus();
+      if (++reads === 2) stopping = manager.stopDriver("first");
+      return status;
+    });
+    expect(await router.invoke(call("account"))).toEqual(error("unavailable"));
+    await stopping;
+    expect(first.driver.invoke).not.toHaveBeenCalled();
+    expect(first.driver.stop).toHaveBeenCalledOnce();
   });
   it("rejects duplicate capability ids within one driver without partial registration", () => {
     const manager = new DriverManager();

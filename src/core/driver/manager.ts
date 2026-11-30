@@ -1,5 +1,5 @@
 import { CapabilityRegistry } from "../capability/registry";
-import { isDriverStatus, type Driver, type DriverOperation, type DriverStatus } from "./types";
+import { DriverUnavailableError, isDriverStatus, type Driver, type DriverOperation, type DriverStatus } from "./types";
 
 interface Entry {
   driver: Driver;
@@ -17,11 +17,7 @@ export class DriverManager {
   register(driver: Driver): void {
     if (this.entries.has(driver.id)) throw new Error(`Duplicate driver: ${driver.id}`);
     const entry: Entry = { driver, state: "stopped", lifecycle: Promise.resolve(), pendingStops: 0 };
-    this.registry.register(driver, () => {
-      if (entry.state !== "started" || entry.pendingStops > 0) return false;
-      try { const status = driver.getStatus(); return isDriverStatus(status) && status.available; }
-      catch { return false; }
-    });
+    this.registry.register(driver, () => this.isAvailable(entry));
     this.entries.set(driver.id, entry);
   }
 
@@ -31,6 +27,19 @@ export class DriverManager {
     const entry = this.entries.get(id);
     if (!entry) throw new Error(`Unknown driver: ${id}`);
     return entry;
+  }
+
+  private acceptsOperations(entry: Entry): boolean {
+    return entry.state === "started" && entry.pendingStops === 0;
+  }
+
+  private isAvailable(entry: Entry): boolean {
+    if (!this.acceptsOperations(entry)) return false;
+    try {
+      const status = entry.driver.getStatus();
+      // Reading driver status may synchronously request a stop; check lifecycle again.
+      return status !== null && typeof status === "object" && status.available === true && this.acceptsOperations(entry);
+    } catch { return false; }
   }
 
   private async cleanup(entry: Entry): Promise<void> {
@@ -84,7 +93,16 @@ export class DriverManager {
     this.registry.unregister(id);
   }
 
-  /** Dispatch only; new callers use OperationRouter, legacy IPC retains its existing gates. */
+  /** Route dispatch rechecks readiness after operation validation. */
+  invokeAvailable(id: string, operation: DriverOperation): unknown {
+    const entry = this.entries.get(id);
+    if (!entry || !this.acceptsOperations(entry)) throw new DriverUnavailableError();
+    const invoke = entry.driver.invoke;
+    if (!this.isAvailable(entry)) throw new DriverUnavailableError();
+    return Reflect.apply(invoke, entry.driver, [operation]);
+  }
+
+  /** Legacy dispatch only; IPC 1.0 retains its existing gates. */
   invoke(id: string, operation: DriverOperation): unknown {
     return this.entry(id).driver.invoke(operation);
   }
