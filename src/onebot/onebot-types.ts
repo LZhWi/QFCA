@@ -18,7 +18,8 @@ export interface OneBotMessageEvent {
   user_id: string | number;
   group_id?: string | number;
   sender?: OneBotSender;
-  message: OneBotSegment[];
+  /** Plain strings or structured segments; the codec validates their contents. */
+  message: OneBotSegment[] | string;
   raw_message?: string;
 }
 
@@ -80,5 +81,5 @@ export function isOneBotMessageEvent(value: unknown): value is OneBotMessageEven
   const event = value as Partial<OneBotMessageEvent>;
   return (event.post_type === "message" || event.post_type === "message_sent")
     && (event.message_type === "private" || event.message_type === "group")
-    && Array.isArray(event.message);
+    && (Array.isArray(event.message) || typeof event.message === "string");
 }

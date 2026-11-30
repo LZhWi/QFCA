@@ -63,6 +63,13 @@ function segmentText(segment: OneBotSegment): string {
   return boundedString(value === undefined ? "" : value);
 }
 function segments(value: unknown): OneBotSegment[] {
+  if (typeof value === "string") {
+    // Generic OneBot plain text only. Rich CQ syntax can carry backend paths
+    // and must arrive as validated structured segments instead.
+    const text = boundedString(value);
+    if (text.includes("[CQ:")) invalid();
+    return [{ type: "text", data: { text } }];
+  }
   if (!Array.isArray(value) || value.length > MAX_SEGMENTS) invalid();
   let mentionCount = 0;
   let textLength = 0;

@@ -10,6 +10,7 @@ Cyrene-Agent 的**独立可选 QQ 模块**，通过专属进程接口接入，�
 - 独立 Node 24 + TypeScript 工程、精确锁文件、Linux/Windows CI 工作流。
 - 私有父子 IPC 入口：`hello → initialize → start`，以及 `send / ackInbound / quiesce / stop / ping`。支持 Node `fork` 和 Electron `utilityProcess` 的 `parentPort` API；Electron 真进程尚待宿主实测。
 - OneBot v11 反向 WebSocket、Bearer token、固定确认账号、连接代次、白名单、群 @ 规则、有限队列和短期入站去重。
+- 入站及引用消息支持有长度限制的纯文本字符串或结构化消息段数组。字符串不解析 CQ 标记；含 CQ 标记的字符串不接收，富消息必须使用结构化数组。群消息要求 @ 时仍需结构化的 @ 消息段。
 - 文本、Unicode 分片、群回复/@、入站昵称/单层引用、未支持消息的明确占位。后台返回错误正文和凭据不进入模块事件/回执。
 - 配套宿主显式协商 `mediaTransfer: "chunked-v1"` 后，提供私有 `mediaBeginUpload / mediaWrite / mediaRead / mediaRelease` 媒体通道。未协商时保持旧文本能力和附件占位，不让旧宿主收到无法消费的附件。
 - 按原请求 part 报告 `sent / partial / failed / unknown`。只认明确后端成功及 message_id；超时/已发送后断线是 unknown，不自动重试。一个长文本 part 内部分片段已发送后失败，也保守标为 unknown，不能按整个 part 重发。

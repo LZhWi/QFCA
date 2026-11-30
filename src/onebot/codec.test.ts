@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { QQ_CONTRACT_LIMITS, validateInboundMessage } from "../contract";
 import { isQqEventAllowed, messageMentionsSelf, normalizeOneBotMessage, oneBotMessageEventId, splitQqText, textPayloads } from "./codec";
 import type { OneBotNormalizerContext } from "./codec";
-import type { OneBotMessageEvent } from "./onebot-types";
+import { isOneBotMessageEvent, type OneBotMessageEvent } from "./onebot-types";
 
 function event(overrides: Partial<OneBotMessageEvent> = {}): OneBotMessageEvent {
   return {
@@ -33,6 +33,36 @@ const policy = { allowedPrivateUserIds: ["1000"], allowedGroupIds: ["2000"], gro
 afterEach(() => vi.restoreAllMocks());
 
 describe("normalizeOneBotMessage", () => {
+  it("normalizes an ordinary plain string exactly like its text segment", async () => {
+    const text = "你好，世界 🌸";
+    const resolveMedia = vi.fn();
+    const ctx = context(undefined, { resolveMedia });
+    const input = event({ message: text });
+    expect(isOneBotMessageEvent(input)).toBe(true);
+    expect(await normalizeOneBotMessage(input, ctx)).toEqual(await normalizeOneBotMessage(
+      event({ message: [{ type: "text", data: { text } }] }), ctx,
+    ));
+    expect(ctx.client.call).not.toHaveBeenCalled();
+    expect(resolveMedia).not.toHaveBeenCalled();
+  });
+
+  it("limits plain strings and requires arrays for rich messages", async () => {
+    const ctx = context();
+    const text = "x".repeat(QQ_CONTRACT_LIMITS.maxTextLength);
+    expect((await normalizeOneBotMessage(event({ message: text }), ctx)).text).toBe(text);
+    await expect(normalizeOneBotMessage(event({ message: text + "x" }), ctx)).rejects.toThrow("Invalid OneBot message");
+    await expect(normalizeOneBotMessage(event({ message: "[CQ:face,id=1]" }), ctx)).rejects.toThrow("Invalid OneBot message");
+    expect(ctx.client.call).not.toHaveBeenCalled();
+  });
+
+  it("extracts plain text from a referenced message without further actions", async () => {
+    const ctx = context(() => ({ message: "原消息" }));
+    const result = await normalizeOneBotMessage(event({
+      message: [{ type: "reply", data: { id: "old-1" } }, { type: "text", data: { text: "回复" } }],
+    }), ctx);
+    expect(result.reply).toEqual({ messageId: "old-1", text: "原消息" });
+    expect(ctx.client.call).toHaveBeenCalledTimes(1);
+  });
   it("counts failed media downloads toward the per-message attempt limit", async () => {
     const resolveMedia = vi.fn(async () => { throw new Error("unavailable"); });
     const input = event({ message: [
@@ -303,6 +333,15 @@ describe("normalizeOneBotMessage", () => {
 });
 
 describe("isQqEventAllowed", () => {
+  it("recognizes plain strings under the existing private and group rules", () => {
+    const privateEvent = event({ message: "ordinary text" });
+    const group = event({ message_type: "group", group_id: "2000", message: "ordinary text" });
+    expect(isQqEventAllowed(privateEvent, policy, "9000")).toBe(true);
+    expect(isQqEventAllowed({ ...privateEvent, user_id: "1001" }, policy, "9000")).toBe(false);
+    expect(messageMentionsSelf(group, "9000")).toBe(false);
+    expect(isQqEventAllowed(group, policy, "9000")).toBe(false);
+    expect(isQqEventAllowed(group, { ...policy, groupRequireMention: false }, "9000")).toBe(true);
+  });
   it("requires the private allowlist or group allowlist and self mention", () => {
     expect(isQqEventAllowed(event(), policy, "9000")).toBe(true);
     expect(isQqEventAllowed(event({ user_id: "1001" }), policy, "9000")).toBe(false);
