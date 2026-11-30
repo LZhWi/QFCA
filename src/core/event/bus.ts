@@ -96,8 +96,11 @@ export class DriverEvents<E extends QfcaEvent> {
         else timer = setTimeout(() => finish("timeout"), 30_000).unref();
       }
     } catch (error) {
-      if (this.pending.get(eventId) === finish) finish("dispatch-failed");
-      else report("dispatch-failed");
+      if (this.pending.get(eventId) === finish) {
+        // Allow retry after failed dispatch without touching a synchronously settled event.
+        this.seen.delete(eventId);
+        finish("dispatch-failed");
+      } else report("dispatch-failed");
       throw error;
     }
     return completion;

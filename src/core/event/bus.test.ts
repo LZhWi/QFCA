@@ -98,6 +98,43 @@ describe("bounded driver event delivery", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("allows the same event ID to be retried after a failed dispatch", async () => {
+    vi.useFakeTimers();
+    const dispatch = vi.fn<() => "await-ack">()
+      .mockImplementationOnce(() => { throw new Error("output failed"); })
+      .mockReturnValue("await-ack");
+    const source = new EventBus<Feed>(dispatch).register("a", "a-account");
+    const event = feed("a", "retry");
+    try {
+      expect(() => source.publish(event, "reliable")).toThrow("output failed");
+      expect(vi.getTimerCount()).toBe(0);
+      const retry = source.publish(event, "reliable");
+      expect(dispatch).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(1);
+      source.ack(event.eventId);
+      expect(await retry).toBe("acked");
+      expect(await source.publish(event, "reliable")).toBe("duplicate");
+      expect(dispatch).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { source.close(); }
+  });
+
+  it("preserves deduplication if dispatch throws after a synchronous ACK", async () => {
+    vi.useFakeTimers();
+    const dispatch = vi.fn((event: Feed) => {
+      source.ack(event.eventId);
+      throw new Error("output failed after ACK");
+    });
+    const source = new EventBus<Feed>(dispatch).register("a", "a-account");
+    const event = feed("a", "ack-before-error");
+    try {
+      expect(() => source.publish(event, "reliable")).toThrow("output failed after ACK");
+      expect(await source.publish(event, "reliable")).toBe("duplicate");
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { source.close(); }
+  });
+
   it("bounds registration and history, and frees slots on synchronous ACK, output failure or close", async () => {
     vi.useFakeTimers();
     const bus = new EventBus<Feed>(event => {
