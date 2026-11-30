@@ -127,6 +127,65 @@ describe("Capability registry and operation routing", () => {
     faulty.driver.getCapabilities.mockImplementation(original);
     expect(await router.invoke(call("account"))).toMatchObject({ ok: true, value: { driver: "healthy" } });
   });
+  it("preserves prototype descriptors, conflict ownership and the validator receiver", async () => {
+    const manager = new DriverManager(), router = new OperationRouter(manager);
+    const first = synthetic("first", "account"), second = synthetic("second", "account");
+    class ReadOperation {
+      #expected = input;
+      get name() { return "read"; }
+      validateInput(value: unknown) { return value === this.#expected; }
+    }
+    class AccountCapability implements CapabilityDescriptor {
+      get id() { return "account"; }
+      get driverId() { return "first"; }
+      get version() { return 1; }
+      get supported() { return true; }
+      get available() { return true; }
+      get authorized() { return true; }
+      get operations() { return [new ReadOperation()]; }
+    }
+    first.driver.getCapabilities.mockImplementation(() => [new AccountCapability()]);
+    manager.register(first.driver); manager.register(second.driver);
+    await Promise.all([manager.startDriver("first"), manager.startDriver("second")]);
+    expect(await router.invoke(call("account"))).toEqual(error("conflict"));
+    expect(await router.invoke(call("account", "first"))).toMatchObject({ ok: true, value: { driver: "first" } });
+    expect(await router.invoke({ ...call("account", "first"), input: {} })).toEqual(error("invalid-input"));
+    expect(first.driver.invoke).toHaveBeenCalledOnce(); expect(second.driver.invoke).not.toHaveBeenCalled();
+    first.driver.getCapabilities.mockImplementation(() => { throw new Error("snapshot failed"); });
+    expect(await router.invoke(call("account"))).toEqual(error("conflict"));
+    expect(await router.invoke(call("account", "first"))).toEqual(error("driver-error"));
+  });
+
+  it("validates the exact captured fields and retains prior ownership when a later descriptor is malformed", async () => {
+    const manager = new DriverManager(), router = new OperationRouter(manager);
+    const first = synthetic("first", "account"), second = synthetic("second", "account");
+    const original = first.driver.getCapabilities()[0];
+    first.driver.getCapabilities.mockImplementation(() => {
+      let reads = 0;
+      return [{ ...original, get id() { return ++reads === 1 ? "account" : "changed"; } }];
+    });
+    manager.register(first.driver); manager.register(second.driver);
+    await Promise.all([manager.startDriver("first"), manager.startDriver("second")]);
+    expect(await router.invoke(call("account"))).toEqual(error("conflict"));
+    expect(await router.invoke(call("account", "first"))).toMatchObject({ ok: true });
+    const sparseOperations = new Array<CapabilityDescriptor["operations"][number]>(1);
+    first.driver.getCapabilities.mockReturnValue([{ ...original, operations: sparseOperations }]);
+    expect(await router.invoke(call("account"))).toEqual(error("conflict"));
+    expect(await router.invoke(call("account", "first"))).toEqual(error("driver-error"));
+    expect(first.driver.invoke).toHaveBeenCalledOnce(); expect(second.driver.invoke).not.toHaveBeenCalled();
+  });
+  it.each([new Error("validator failed"), new UnsupportedDriverOperationError()])("returns driver-error rather than rejecting for a throwing validator: %s", async failure => {
+    const manager = new DriverManager(), router = new OperationRouter(manager);
+    const first = synthetic("first", "account");
+    const descriptor = first.driver.getCapabilities()[0];
+    const validateInput = vi.fn(() => { throw failure; });
+    first.driver.getCapabilities.mockReturnValue([{ ...descriptor, operations: [{ name: "read", validateInput }] }]);
+    manager.register(first.driver);
+    await manager.startDriver("first");
+    expect(await router.invoke(call("account"))).toEqual(error("driver-error"));
+    expect(validateInput).toHaveBeenCalledWith(input);
+    expect(first.driver.invoke).not.toHaveBeenCalled();
+  });
   it("rejects unsupported capability/operation, unauthorized and unavailable separately, without calling the driver", async () => {
     const manager = new DriverManager(), router = new OperationRouter(manager);
     const first = synthetic("first", "account"); manager.register(first.driver);

@@ -1,5 +1,5 @@
 import type { Driver } from "../driver/types";
-import type { CapabilityDescriptor } from "./types";
+import type { CapabilityDescriptor, OperationDescriptor } from "./types";
 
 interface Provider {
   driver: Driver;
@@ -26,17 +26,27 @@ export class CapabilityRegistry {
 
   private read(driver: Driver): readonly CapabilityDescriptor[] {
     const capabilities = driver.getCapabilities();
+    if (!Array.isArray(capabilities)) throw new Error(`Invalid capabilities for driver: ${driver.id}`);
     const ids = new Set<string>();
+    const snapshot: CapabilityDescriptor[] = [];
     for (const capability of capabilities) {
-      if (capability.driverId !== driver.id || ids.has(capability.id)) throw new Error(`Invalid or duplicate capability: ${capability.id} (${driver.id})`);
-      ids.add(capability.id);
-      const operations = new Set<string>();
-      for (const operation of capability.operations) {
-        if (operations.has(operation.name)) throw new Error(`Duplicate operation: ${operation.name} (${capability.id})`);
-        operations.add(operation.name);
+      // Capture interface fields once, including prototype getters, before validating them.
+      const { id, driverId, version, supported, available, authorized, operations } = capability;
+      if (typeof id !== "string" || driverId !== driver.id || ids.has(id) || !Number.isFinite(version)
+        || typeof supported !== "boolean" || typeof available !== "boolean" || typeof authorized !== "boolean"
+        || !Array.isArray(operations)) throw new Error(`Invalid or duplicate capability: ${id} (${driver.id})`);
+      ids.add(id);
+      const names = new Set<string>();
+      const operationSnapshots: OperationDescriptor[] = [];
+      for (const operation of operations) {
+        const { name, validateInput } = operation;
+        if (typeof name !== "string" || typeof validateInput !== "function" || names.has(name)) throw new Error(`Invalid or duplicate operation: ${name} (${id})`);
+        names.add(name);
+        operationSnapshots.push({ name, validateInput: validateInput.bind(operation) });
       }
+      snapshot.push({ id, driverId, version, supported, available, authorized, operations: operationSnapshots });
     }
-    return capabilities.map(capability => ({ ...capability, operations: capability.operations.map(operation => ({ ...operation })) }));
+    return snapshot;
   }
 
   list(capabilityId?: string, driverId?: string): CapabilitySnapshot[] {

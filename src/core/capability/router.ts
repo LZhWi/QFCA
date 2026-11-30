@@ -26,7 +26,11 @@ export class OperationRouter {
     if (!capability.authorized) return { ok: false, error: { code: "unauthorized" } };
     if (!capability.available) return { ok: false, error: { code: "unavailable" } };
     const operation = capability.operations.find(operation => operation.name === request.operation)!;
-    if (!operation.validateInput(request.input)) return { ok: false, error: { code: "invalid-input" } };
+    try {
+      if (!operation.validateInput(request.input)) return { ok: false, error: { code: "invalid-input" } };
+    } catch {
+      return { ok: false, error: { code: "driver-error" } };
+    }
     try {
       const value = await this.drivers.invoke(capability.driverId, { capabilityId: capability.id, method: operation.name, payload: request.input });
       return { ok: true, value };
