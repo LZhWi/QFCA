@@ -3,19 +3,20 @@ import {
   type QqRequest, type QqResponse, type QqEvent, type QqRuntimeErrorCode,
   type QqInboundMessageV1,
 } from "../contract";
-import { QqOneBotSession, TEXT_CAPABILITIES, type QqSessionOptions } from "./session";
+import { TEXT_CAPABILITIES } from "./session";
+import { DriverManager } from "../core/driver/manager";
+import { UnsupportedDriverOperationError } from "../core/driver/types";
+import { OneBotDriver, ONEBOT_DRIVER_ID, type SessionFactory } from "../drivers/onebot/driver";
 
 // package metadata is copied into the signed payload. A rehearsal version is
 // explicit and never silently derived by stripping the development suffix.
 export const MODULE_VERSION: string = (require("../../package.json") as { version: string }).version;
-type Session = Pick<QqOneBotSession, "start" | "stop" | "quiesce" | "send"> & Partial<Pick<QqOneBotSession, "mediaBeginUpload" | "mediaWrite" | "mediaRead" | "mediaRelease">>;
-export type SessionFactory = (options: QqSessionOptions) => Session;
+export type { SessionFactory } from "../drivers/onebot/driver";
 
 /** A private local endpoint, not an arbitrary OneBot-action or plugin port. */
 export class QqProtocolEndpoint {
   private identity: Pick<QqRequest, "apiVersion" | "instanceId" | "runtimeEpoch"> | null = null;
-  private session: Session | null = null;
-  private initialized = false;
+  private readonly drivers = new DriverManager();
   private started = false;
   private closed = false;
   private requests = new Set<string>();
@@ -27,7 +28,7 @@ export class QqProtocolEndpoint {
 
   constructor(
     private readonly output: (message: QqResponse | QqEvent) => void,
-    private readonly factory: SessionFactory = (options) => new QqOneBotSession(options),
+    private readonly factory?: SessionFactory,
   ) {}
 
   /** False means malformed, wrong instance or replay; never dispatch it. */
@@ -66,52 +67,49 @@ export class QqProtocolEndpoint {
         switch (request.method) {
           case "hello": payload = { moduleId: "qfca", moduleVersion: MODULE_VERSION, apiSupport: { ...QQ_API_SUPPORT } }; break;
           case "initialize": {
-            if (this.initialized) { this.respond(request, "invalid-request"); return; }
+            if (this.drivers.getDriver(ONEBOT_DRIVER_ID)) { this.respond(request, "invalid-request"); return; }
             try {
-              this.session = this.factory({
+              this.drivers.register(new OneBotDriver({
                 config: request.payload.config, accessToken: request.payload.credentials.accessToken,
                 runtimeEpoch: request.runtimeEpoch, mediaTransfer: request.payload.mediaTransfer,
                 onInbound: (message) => this.inbound(message),
                 onCapabilities: (capabilities) => this.event("capability-changed", capabilities),
                 onStatus: (status) => this.event("status", status),
-              });
+              }, this.factory));
             } catch { this.respond(request, "invalid-request"); return; }
-            this.initialized = true;
             payload = { capabilities: structuredClone(TEXT_CAPABILITIES) };
             break;
           }
           case "start": {
-            if (!this.session) { this.respond(request, "not-initialized"); return; }
-            payload = await this.session.start();
+            if (!this.drivers.getDriver(ONEBOT_DRIVER_ID)) { this.respond(request, "not-initialized"); return; }
+            payload = await this.drivers.startDriver(ONEBOT_DRIVER_ID);
             this.started = true;
             break;
           }
-          case "send": {
-            if (!this.session || !this.started) { this.respond(request, "not-running"); return; }
-            payload = await this.session.send(request.payload);
-            break;
-          }
+          case "send":
           case "mediaBeginUpload": case "mediaWrite": case "mediaRead": case "mediaRelease": {
-            if (!this.session || !this.started) { this.respond(request, "not-running"); return; }
-            // Dispatch narrow, already validated media methods only; old test sessions stay compatible.
-            const method = this.session[request.method];
-            if (!method) { this.respond(request, "invalid-request"); return; }
-            payload = await (method as (value: unknown) => unknown).call(this.session, request.payload);
+            if (!this.started) { this.respond(request, "not-running"); return; }
+            try { payload = await this.drivers.invoke(ONEBOT_DRIVER_ID, request); }
+            catch (error) {
+              if (!(error instanceof UnsupportedDriverOperationError)) throw error;
+              this.respond(request, "invalid-request"); return;
+            }
             break;
           }
           case "quiesce": {
-            if (!this.session) { this.respond(request, "not-initialized"); return; }
-            this.session.quiesce(); payload = {}; break;
+            if (!this.drivers.getDriver(ONEBOT_DRIVER_ID)) { this.respond(request, "not-initialized"); return; }
+            this.drivers.quiesceDriver(ONEBOT_DRIVER_ID); payload = {}; break;
           }
           case "stop": {
             this.started = false;
             this.releaseInbound();
-            await this.session?.stop(); payload = {}; break;
+            if (this.drivers.getDriver(ONEBOT_DRIVER_ID)) await this.drivers.stopDriver(ONEBOT_DRIVER_ID);
+            payload = {}; break;
           }
           case "ackInbound": {
             // ACK releases transport pressure only, not a full agent turn.
             // No ACK outcome triggers automatic replay or QQ backend action.
-            if (!this.session) { this.respond(request, "not-initialized"); return; }
+            if (!this.drivers.getDriver(ONEBOT_DRIVER_ID)) { this.respond(request, "not-initialized"); return; }
             this.inboundAcks.get(request.payload.eventId)?.();
             payload = {}; break;
           }
@@ -161,8 +159,7 @@ export class QqProtocolEndpoint {
     this.closed = true;
     this.releaseInbound();
     await this.lifecycle;
-    await this.session?.stop();
-    this.session = null;
+    if (this.drivers.getDriver(ONEBOT_DRIVER_ID)) await this.drivers.disposeDriver(ONEBOT_DRIVER_ID);
   }
   get isClosed(): boolean { return this.closed; }
 }
