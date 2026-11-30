@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { QqProtocolEndpoint } from "./endpoint";
-import type { QqEnvelope, QqMethod, QqRequestPayloads } from "../contract";
+import { TEXT_CAPABILITIES } from "./session";
+import type { QqBackendStatus, QqEnvelope, QqMethod, QqRequestPayloads } from "../contract";
 
 function request<K extends QqMethod>(method: K, payload: QqRequestPayloads[K], id: string = method) {
   return { kind: "request", apiVersion: { major: 1, minor: 0 }, instanceId: "instance", runtimeEpoch: 5,
@@ -9,6 +10,136 @@ function request<K extends QqMethod>(method: K, payload: QqRequestPayloads[K], i
 const initialize = { config: { configRevision: 0, listen: { host: "127.0.0.1", port: 3001 }, expectedSelfId: "10001",
   allowedPrivateUserIds: ["10002"], allowedGroupIds: [], groupRequireMention: true }, credentials: { accessToken: "secret" } };
 describe("QqProtocolEndpoint", () => {
+  it.each([
+    { phase: "running" as const, selfId: "10001", connectionEpoch: -1 },
+    { phase: "waiting-backend" as const, unexpected: () => undefined },
+  ])("cleans up an invalid startup snapshot without marking the driver or endpoint started, then permits retry: %j", async (snapshot) => {
+    const output: QqEnvelope[] = [];
+    const start = vi.fn<() => Promise<QqBackendStatus>>()
+      .mockResolvedValueOnce(snapshot)
+      .mockResolvedValueOnce({ phase: "running", selfId: "10001", connectionEpoch: 2 });
+    const send = vi.fn();
+    const stop = vi.fn(async () => undefined);
+    const endpoint = new QqProtocolEndpoint((value) => output.push(value), () => ({
+      start, stop, quiesce: () => undefined, send,
+    }));
+    await endpoint.receive(request("hello", {}));
+    await endpoint.receive(request("initialize", initialize));
+    await endpoint.receive(request("start", {}, "invalid"));
+    expect(output.at(-1)).toMatchObject({ responseTo: "invalid", ok: false, error: { code: "internal" } });
+    expect(stop).toHaveBeenCalledOnce();
+    await endpoint.receive(request("send", { operationId: "op", runtimeEpoch: 5, connectionEpoch: 1,
+      selfId: "10001", conversation: { type: "private", peerId: "10002" }, parts: [{ kind: "text", text: "hi" }] }));
+    const sendResponse = output.at(-1);
+    await endpoint.receive(request("start", {}, "retry"));
+    expect(output.at(-1)).toMatchObject({ responseTo: "retry", ok: true, payload: { phase: "running", selfId: "10001", connectionEpoch: 2 } });
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(sendResponse).toMatchObject({ ok: false, error: { code: "not-running" } });
+    expect(send).not.toHaveBeenCalled();
+    await endpoint.close();
+  });
+  it.each([
+    [{ phase: "waiting-backend" }, { phase: "running", selfId: "10001", connectionEpoch: 2 }],
+    [{ phase: "running", selfId: "10001", connectionEpoch: 2 }, { phase: "waiting-backend" }],
+    [{ phase: "running", selfId: "10001", connectionEpoch: 2 }, undefined],
+  ] satisfies [QqBackendStatus, QqBackendStatus | undefined][])("preserves a newer status during start or uses the snapshot without an event: %j, %j", async (snapshot, newer) => {
+    const output: QqEnvelope[] = [];
+    let startCount = 0;
+    const endpoint = new QqProtocolEndpoint((value) => output.push(value), (options) => ({
+      start: async () => {
+        startCount++;
+        if (newer) options.onStatus?.(newer);
+        return snapshot;
+      },
+      stop: async () => undefined, quiesce: () => undefined, send: vi.fn(),
+    }));
+    await endpoint.receive(request("hello", {}));
+    await endpoint.receive(request("initialize", initialize));
+    await endpoint.receive(request("start", {}, "first"));
+    expect(output.at(-1)).toMatchObject({ responseTo: "first", ok: true, payload: snapshot });
+    await endpoint.receive(request("start", {}, "again"));
+    expect(output.at(-1)).toMatchObject({ responseTo: "again", ok: true, payload: newer ?? snapshot });
+    expect(startCount).toBe(1);
+    await endpoint.close();
+  });
+  it("keeps lifecycle responses, current backend status and stop notifications across driver routing", async () => {
+    const output: QqEnvelope[] = [];
+    const start = vi.fn(async () => ({ phase: "waiting-backend" as const })).mockRejectedValueOnce(new Error("bind failed"));
+    const quiesce = vi.fn();
+    let statusChanged!: (status: QqBackendStatus) => void;
+    const stop = vi.fn(async () => undefined);
+    const endpoint = new QqProtocolEndpoint((value) => output.push(value), (options) => {
+      statusChanged = options.onStatus!;
+      stop.mockImplementation(async () => { options.onCapabilities?.(TEXT_CAPABILITIES); });
+      return { start, stop, quiesce, send: vi.fn() };
+    });
+    await endpoint.receive(request("hello", {}));
+    await endpoint.receive(request("stop", {}, "before_init"));
+    expect(output.at(-1)).toMatchObject({ ok: true, payload: {} });
+    await endpoint.receive(request("initialize", initialize));
+    await endpoint.receive(request("start", {}, "failed"));
+    expect(output.at(-1)).toMatchObject({ ok: false, error: { code: "internal" } });
+    await endpoint.receive(request("start", {}, "retry"));
+    expect(output.at(-1)).toMatchObject({ ok: true, payload: { phase: "waiting-backend" } });
+    statusChanged({ phase: "running", selfId: "10001", connectionEpoch: 2 });
+    await endpoint.receive(request("start", {}, "again"));
+    expect(output.at(-1)).toMatchObject({ ok: true, payload: { phase: "running", selfId: "10001", connectionEpoch: 2 } });
+    expect(start).toHaveBeenCalledTimes(2);
+    await endpoint.receive(request("quiesce", {}));
+    expect(quiesce).toHaveBeenCalledOnce();
+    for (const id of ["stop1", "stop2"]) {
+      await endpoint.receive(request("stop", {}, id));
+      expect(output.at(-2)).toMatchObject({ kind: "event", event: "capability-changed", payload: TEXT_CAPABILITIES });
+      expect(output.at(-1)).toMatchObject({ kind: "response", ok: true, responseTo: id, payload: {} });
+    }
+    await endpoint.receive(request("start", {}, "restart"));
+    expect(start).toHaveBeenCalledTimes(3);
+    await endpoint.close();
+    expect(stop).toHaveBeenCalledTimes(3);
+  });
+  it("forwards only validated send/media requests and preserves unavailable and failed response codes", async () => {
+    const output: QqEnvelope[] = [];
+    const send = vi.fn(async () => ({ operationId: "op", outcome: "sent" as const, parts: [{ partIndex: 0, outcome: "sent" as const, messageId: "7001" }] }));
+    const mediaBeginUpload = vi.fn(() => ({ mediaId: "handle" }));
+    const mediaWrite = vi.fn(() => ({}));
+    const mediaRelease = vi.fn(() => { throw new Error("backend failure"); });
+    const endpoint = new QqProtocolEndpoint((value) => output.push(value), () => ({
+      start: async () => ({ phase: "waiting-backend" }), stop: async () => undefined,
+      quiesce: () => undefined, send, mediaBeginUpload, mediaWrite, mediaRelease,
+    }));
+    const conversation = { type: "private" as const, peerId: "10002" };
+    const message: QqRequestPayloads["send"] = { operationId: "op", runtimeEpoch: 5, connectionEpoch: 1,
+      selfId: "10001", conversation, parts: [{ kind: "text", text: "hi" }] };
+    const begin: QqRequestPayloads["mediaBeginUpload"] = { connectionEpoch: 1, operationId: "op", conversation,
+      media: { kind: "image", size: 1 }, sha256: "a".repeat(64) };
+    const write = { connectionEpoch: 1, mediaId: "handle", offset: 0, data: "YQ==" };
+    await endpoint.receive(request("hello", {}));
+    await endpoint.receive(request("initialize", initialize));
+    await endpoint.receive(request("send", message, "before_start"));
+    expect(output.at(-1)).toMatchObject({ ok: false, error: { code: "not-running" } });
+    expect(send).not.toHaveBeenCalled();
+    await endpoint.receive(request("start", {}));
+    await endpoint.receive(request("send", message));
+    expect(send).toHaveBeenCalledWith(message);
+    expect(output.at(-1)).toMatchObject({ ok: true, payload: { outcome: "sent" } });
+    await endpoint.receive(request("mediaBeginUpload", begin));
+    expect(mediaBeginUpload).toHaveBeenCalledWith(begin);
+    expect(output.at(-1)).toMatchObject({ ok: true, payload: { mediaId: "handle" } });
+    await endpoint.receive(request("mediaWrite", write));
+    expect(mediaWrite).toHaveBeenCalledWith(write);
+    expect(output.at(-1)).toMatchObject({ ok: true, payload: {} });
+    await endpoint.receive(request("mediaRead", { connectionEpoch: 1, mediaId: "handle", eventId: "event", offset: 0, limit: 1 }));
+    expect(output.at(-1)).toMatchObject({ ok: false, error: { code: "invalid-request" } });
+    const release = { connectionEpoch: 1, mediaId: "handle" };
+    await endpoint.receive(request("mediaRelease", release));
+    expect(mediaRelease).toHaveBeenCalledWith(release);
+    expect(output.at(-1)).toMatchObject({ ok: false, error: { code: "internal" } });
+    await endpoint.receive(request("stop", {}));
+    await endpoint.receive(request("send", message, "after_stop"));
+    expect(output.at(-1)).toMatchObject({ ok: false, error: { code: "not-running" } });
+    expect(send).toHaveBeenCalledOnce();
+    await endpoint.close();
+  });
   it("orders hello/initialize/start and rejects duplicate, extra-field and stale envelopes", async () => {
     const output: QqEnvelope[] = [];
     const start = vi.fn(async () => ({ phase: "waiting-backend" as const }));
