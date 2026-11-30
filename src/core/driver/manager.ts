@@ -24,12 +24,25 @@ export class DriverManager {
     return entry;
   }
 
+  private async cleanup(entry: Entry): Promise<void> {
+    entry.state = "cleanup-pending";
+    await entry.driver.stop();
+    entry.state = "stopped";
+  }
+
   startDriver(id: string): Promise<QqBackendStatus> {
     const entry = this.entry(id);
     const next = entry.lifecycle.then(async () => {
       if (entry.state === "cleanup-pending") throw new Error("Driver cleanup pending");
-      const status = entry.state === "started" ? entry.driver.getStatus() : await entry.driver.start();
-      if (!validateResponsePayload("start", status)) throw new Error("Invalid driver startup status");
+      const alreadyStarted = entry.state === "started";
+      const status = alreadyStarted ? entry.driver.getStatus() : await entry.driver.start();
+      try {
+        if (!validateResponsePayload("start", status)) throw new Error("Invalid driver startup status");
+      } catch (error) {
+        // A fulfilled new start can own resources even when its snapshot is invalid.
+        if (!alreadyStarted) await this.cleanup(entry);
+        throw error;
+      }
       entry.state = "started";
       return status;
     });
@@ -46,11 +59,9 @@ export class DriverManager {
 
   stopDriver(id: string): Promise<void> {
     const entry = this.entry(id);
-    const next = entry.lifecycle.then(async () => {
-      entry.state = "cleanup-pending";
+    const next = entry.lifecycle.then(() => {
       // Preserve driver-specific cleanup/notifications even before start or on repeat stop.
-      await entry.driver.stop();
-      entry.state = "stopped";
+      return this.cleanup(entry);
     });
     entry.lifecycle = next.catch(() => undefined);
     return next;

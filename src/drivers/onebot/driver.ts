@@ -1,4 +1,4 @@
-import type { QqBackendStatus } from "../../contract";
+import { validateResponsePayload, type QqBackendStatus } from "../../contract";
 import { UnsupportedDriverOperationError, type Driver, type DriverOperation } from "../../core/driver/types";
 import { QqOneBotSession, type QqSessionOptions } from "../../runtime/session";
 
@@ -26,8 +26,9 @@ export class OneBotDriver implements Driver {
   async start(): Promise<QqBackendStatus> {
     const revision = this.statusRevision;
     const status = await this.session.start();
-    // A newer status event may arrive before the startup snapshot resolves.
-    if (revision === this.statusRevision) this.status = structuredClone(status);
+    // Cache only valid snapshots; the manager must see invalid results for rollback.
+    // A newer status event may also arrive before the startup snapshot resolves.
+    if (revision === this.statusRevision && validateResponsePayload("start", status)) this.status = structuredClone(status);
     return status;
   }
 

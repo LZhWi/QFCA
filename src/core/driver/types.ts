@@ -8,6 +8,7 @@ export class UnsupportedDriverOperationError extends Error {}
 
 export interface Driver {
   readonly id: string;
+  /** A rejected start rolls back its own partial initialization; a fulfilled start is managed by the caller. */
   start(): Promise<QqBackendStatus>;
   getStatus(): QqBackendStatus;
   quiesce(): void;

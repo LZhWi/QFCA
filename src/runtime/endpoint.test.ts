@@ -10,19 +10,24 @@ function request<K extends QqMethod>(method: K, payload: QqRequestPayloads[K], i
 const initialize = { config: { configRevision: 0, listen: { host: "127.0.0.1", port: 3001 }, expectedSelfId: "10001",
   allowedPrivateUserIds: ["10002"], allowedGroupIds: [], groupRequireMention: true }, credentials: { accessToken: "secret" } };
 describe("QqProtocolEndpoint", () => {
-  it("rejects an invalid startup snapshot without marking the driver or endpoint started, then permits retry", async () => {
+  it.each([
+    { phase: "running" as const, selfId: "10001", connectionEpoch: -1 },
+    { phase: "waiting-backend" as const, unexpected: () => undefined },
+  ])("cleans up an invalid startup snapshot without marking the driver or endpoint started, then permits retry: %j", async (snapshot) => {
     const output: QqEnvelope[] = [];
     const start = vi.fn<() => Promise<QqBackendStatus>>()
-      .mockResolvedValueOnce({ phase: "running", selfId: "10001", connectionEpoch: -1 })
+      .mockResolvedValueOnce(snapshot)
       .mockResolvedValueOnce({ phase: "running", selfId: "10001", connectionEpoch: 2 });
     const send = vi.fn();
+    const stop = vi.fn(async () => undefined);
     const endpoint = new QqProtocolEndpoint((value) => output.push(value), () => ({
-      start, stop: async () => undefined, quiesce: () => undefined, send,
+      start, stop, quiesce: () => undefined, send,
     }));
     await endpoint.receive(request("hello", {}));
     await endpoint.receive(request("initialize", initialize));
     await endpoint.receive(request("start", {}, "invalid"));
     expect(output.at(-1)).toMatchObject({ responseTo: "invalid", ok: false, error: { code: "internal" } });
+    expect(stop).toHaveBeenCalledOnce();
     await endpoint.receive(request("send", { operationId: "op", runtimeEpoch: 5, connectionEpoch: 1,
       selfId: "10001", conversation: { type: "private", peerId: "10002" }, parts: [{ kind: "text", text: "hi" }] }));
     const sendResponse = output.at(-1);

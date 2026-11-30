@@ -121,4 +121,67 @@ describe("DriverManager", () => {
     expect(manager.getDriver("one")).toBeUndefined();
     await manager.disposeDriver("two");
   });
+
+  it("cleans up an invalid new startup before executing an already queued retry", async () => {
+    const manager = new DriverManager();
+    const f = fixture("one");
+    const trace: string[] = [];
+    let resources = 0;
+    f.driver.start.mockImplementationOnce(async () => {
+      trace.push("invalid start"); resources++;
+      return { phase: "running", selfId: "10001", connectionEpoch: -1 };
+    }).mockImplementationOnce(async () => {
+      trace.push("retry"); resources++;
+      expect(resources).toBe(1);
+      return { phase: "waiting-backend" };
+    });
+    f.driver.stop.mockImplementation(async () => {
+      await Promise.resolve();
+      trace.push("cleanup"); resources--;
+    });
+    manager.register(f.driver);
+    const results = await Promise.allSettled([manager.startDriver("one"), manager.startDriver("one")]);
+    expect(results.map(result => result.status)).toEqual(["rejected", "fulfilled"]);
+    expect(trace).toEqual(["invalid start", "cleanup", "retry"]);
+    expect(resources).toBe(1);
+    await manager.disposeDriver("one");
+    expect(resources).toBe(0);
+  });
+
+  it("blocks restart if cleaning up an invalid startup fails, until cleanup succeeds", async () => {
+    const manager = new DriverManager();
+    const f = fixture("one");
+    let resources = 0;
+    f.driver.start.mockImplementationOnce(async () => {
+      resources++; return { phase: "running", selfId: "10001", connectionEpoch: -1 };
+    }).mockImplementationOnce(async () => { resources++; return { phase: "waiting-backend" }; });
+    f.driver.stop.mockRejectedValueOnce(new Error("cleanup failed"))
+      .mockImplementation(async () => { resources--; });
+    manager.register(f.driver);
+    await expect(manager.startDriver("one")).rejects.toThrow("cleanup failed");
+    expect(resources).toBe(1);
+    await expect(manager.startDriver("one")).rejects.toThrow("cleanup pending");
+    expect(f.driver.start).toHaveBeenCalledOnce();
+    await manager.stopDriver("one");
+    expect(resources).toBe(0);
+    await manager.startDriver("one");
+    expect(resources).toBe(1);
+    await manager.disposeDriver("one");
+    expect(resources).toBe(0);
+  });
+
+  it("does not stop an existing running driver when a repeated status query is invalid", async () => {
+    const manager = new DriverManager();
+    const f = fixture("one");
+    manager.register(f.driver);
+    await manager.startDriver("one");
+    f.setStatus({ phase: "running", selfId: "10001", connectionEpoch: -1 });
+    await expect(manager.startDriver("one")).rejects.toThrow("Invalid driver startup status");
+    expect(f.driver.stop).not.toHaveBeenCalled();
+    expect(f.isActive()).toBe(true);
+    f.setStatus({ phase: "running", selfId: "10001", connectionEpoch: 2 });
+    expect(await manager.startDriver("one")).toMatchObject({ phase: "running", connectionEpoch: 2 });
+    expect(f.driver.start).toHaveBeenCalledOnce();
+    await manager.disposeDriver("one");
+  });
 });
