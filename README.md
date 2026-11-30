@@ -38,7 +38,7 @@ Cyrene-Agent 的**独立可选 QQ 模块**，通过专属进程接口接入，�
 
 连接替换时立即结清旧连接尚未派发的排队项，并逐条报告 `stale`。已交付的消息继续占用其 ACK 等待，新连接的有效消息按原顺序等待。IPC 1.0 的 ACK 只含事件 ID 和结果；如果在停止清理或去重窗口过期后再次交付同一 ID，迟到的旧 ACK 无法与新 ACK 区分。
 
-进程内可订阅 Node.js `diagnostics_channel` 的 `qfca.events`。总线报告拒绝、去重、满额、超时、停止释放和派发异常的原因及来源标识。OneBot 传输层还报告已有队列溢出（`overloaded`）等诊断。记录不含消息正文、附件内容或访问令牌。
+进程内可通过开发库入口导出的 `eventDiagnostics.subscribe(listener)` 订阅 `qfca.events`，通过 `eventDiagnostics.unsubscribe(listener)` 取消订阅。订阅回调的同步异常和返回 Promise 的拒绝均独立处理，其他订阅器及事件交付不会因此受影响。总线报告拒绝、去重、满额、超时、停止释放和派发异常的原因及来源标识。OneBot 传输层还报告已有队列溢出（`overloaded`）等诊断。记录不含消息正文、附件内容或访问令牌。诊断订阅入口为 QFCA 自有接口。
 
 ## 开发验证
 

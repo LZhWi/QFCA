@@ -1,7 +1,3 @@
-import { channel } from "node:diagnostics_channel";
-
-export const eventDiagnostics = channel("qfca.events");
-
 export type QfcaEvent<P extends object = Record<string, unknown>> = {
   [K in keyof P & string]: {
     eventId: string; driverId: string; accountId: string; event: K;
@@ -13,6 +9,32 @@ type Policy = "reliable" | "best-effort";
 type Settlement = "acked" | "timeout" | "released" | "dispatch-failed";
 type Refusal = "duplicate" | "backpressure" | "dropped" | "stale" | "closed" | "wrong-source" | "invalid";
 type Dispatcher<E> = (event: E) => "handled" | "await-ack";
+
+export interface EventDiagnostic {
+  reason: string;
+  driverId: string;
+  accountId?: string;
+  eventId?: string;
+  connectionEpoch?: number;
+  policy?: Policy;
+}
+type DiagnosticSubscriber = (diagnostic: Readonly<EventDiagnostic>, name: "qfca.events") => void | Promise<void>;
+const diagnosticSubscribers = new Set<DiagnosticSubscriber>();
+
+/** Invoke subscribers directly: diagnostics_channel would rethrow subscriber errors on nextTick. */
+export const eventDiagnostics = {
+  subscribe(subscriber: DiagnosticSubscriber): void { diagnosticSubscribers.add(subscriber); },
+  unsubscribe(subscriber: DiagnosticSubscriber): boolean { return diagnosticSubscribers.delete(subscriber); },
+  publish(diagnostic: EventDiagnostic): void {
+    for (const subscriber of [...diagnosticSubscribers]) {
+      try {
+        const result = subscriber(diagnostic, "qfca.events");
+        if (result !== undefined) void Promise.resolve(result).catch(() => undefined);
+      } catch { /* A failed observer must not interfere with delivery or other observers. */ }
+    }
+  },
+};
+
 const quota = { reliable: 64, "best-effort": 16 } as const;
 const boundedId = (id: string) => typeof id === "string" && id.length > 0 && id.length <= 128;
 

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { QqProtocolEndpoint } from "./endpoint";
 import { TEXT_CAPABILITIES, type QqSessionOptions } from "./session";
+import { eventDiagnostics } from "../index";
 import type { QqBackendStatus, QqEnvelope, QqInboundMessageV1, QqMethod, QqRequestPayloads } from "../contract";
 
 function request<K extends QqMethod>(method: K, payload: QqRequestPayloads[K], id: string = method) {
@@ -10,8 +11,16 @@ function request<K extends QqMethod>(method: K, payload: QqRequestPayloads[K], i
 const initialize = { config: { configRevision: 0, listen: { host: "127.0.0.1", port: 3001 }, expectedSelfId: "10001",
   allowedPrivateUserIds: ["10002"], allowedGroupIds: [], groupRequireMention: true }, credentials: { accessToken: "secret" } };
 describe("QqProtocolEndpoint", () => {
-  it("keeps the inbound wire payload and releases pressure on every ACK outcome, timeout, stop and close", async () => {
+  it.each([false, true])("keeps inbound, ACK and lifecycle semantics with throwing diagnostic subscribers: %s", async (throwDiagnostics) => {
     vi.useFakeTimers();
+    const throwing = vi.fn(() => { throw new Error("diagnostic subscriber failed"); });
+    const rejecting = vi.fn(async () => { throw new Error("diagnostic subscriber rejected"); });
+    const observer = vi.fn();
+    if (throwDiagnostics) {
+      eventDiagnostics.subscribe(throwing);
+      eventDiagnostics.subscribe(rejecting);
+      eventDiagnostics.subscribe(observer);
+    }
     const output: QqEnvelope[] = [];
     let session!: QqSessionOptions;
     const endpoint = new QqProtocolEndpoint(value => output.push(value), options => {
@@ -28,6 +37,7 @@ describe("QqProtocolEndpoint", () => {
       await endpoint.receive(request("hello", {}));
       await endpoint.receive(request("initialize", initialize));
       await endpoint.receive(request("start", {}));
+      session.onDiagnostic!("overloaded");
       for (const outcome of ["accepted", "busy", "rejected-policy", "unsupported", "duplicate", "stale-instance"] as const) {
         const payload = message(outcome);
         let settled = false;
@@ -70,7 +80,23 @@ describe("QqProtocolEndpoint", () => {
       await endpoint.close();
       await closing;
       expect(vi.getTimerCount()).toBe(0);
-    } finally { await endpoint.close(); vi.useRealTimers(); }
+      if (throwDiagnostics) {
+        for (const reason of ["overloaded", "timeout", "stale", "duplicate", "released"]) {
+          expect(observer).toHaveBeenCalledWith(expect.objectContaining({ driverId: "onebot", reason }), "qfca.events");
+        }
+        expect(throwing).toHaveBeenCalledTimes(observer.mock.calls.length);
+        expect(rejecting).toHaveBeenCalledTimes(observer.mock.calls.length);
+        eventDiagnostics.unsubscribe(observer);
+        const count = observer.mock.calls.length;
+        session.onDiagnostic!("event");
+        expect(observer).toHaveBeenCalledTimes(count);
+      }
+    } finally {
+      eventDiagnostics.unsubscribe(throwing);
+      eventDiagnostics.unsubscribe(rejecting);
+      eventDiagnostics.unsubscribe(observer);
+      await endpoint.close(); vi.useRealTimers();
+    }
   });
   it.each([
     { phase: "running" as const, selfId: "10001", connectionEpoch: -1 },
