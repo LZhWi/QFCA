@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { QqProtocolEndpoint } from "./endpoint";
-import { TEXT_CAPABILITIES } from "./session";
-import type { QqBackendStatus, QqEnvelope, QqMethod, QqRequestPayloads } from "../contract";
+import { TEXT_CAPABILITIES, type QqSessionOptions } from "./session";
+import type { QqBackendStatus, QqEnvelope, QqInboundMessageV1, QqMethod, QqRequestPayloads } from "../contract";
 
 function request<K extends QqMethod>(method: K, payload: QqRequestPayloads[K], id: string = method) {
   return { kind: "request", apiVersion: { major: 1, minor: 0 }, instanceId: "instance", runtimeEpoch: 5,
@@ -10,6 +10,68 @@ function request<K extends QqMethod>(method: K, payload: QqRequestPayloads[K], i
 const initialize = { config: { configRevision: 0, listen: { host: "127.0.0.1", port: 3001 }, expectedSelfId: "10001",
   allowedPrivateUserIds: ["10002"], allowedGroupIds: [], groupRequireMention: true }, credentials: { accessToken: "secret" } };
 describe("QqProtocolEndpoint", () => {
+  it("keeps the inbound wire payload and releases pressure on every ACK outcome, timeout, stop and close", async () => {
+    vi.useFakeTimers();
+    const output: QqEnvelope[] = [];
+    let session!: QqSessionOptions;
+    const endpoint = new QqProtocolEndpoint(value => output.push(value), options => {
+      session = options;
+      return { start: async () => ({ phase: "running", selfId: "10001", connectionEpoch: 1 }),
+        stop: async () => { options.onCapabilities?.(TEXT_CAPABILITIES); }, quiesce: vi.fn(), send: vi.fn() };
+    });
+    const message = (eventId: string, connectionEpoch = 1): QqInboundMessageV1 => ({
+      eventId, backendMessageId: "42", selfId: "10001", connectionEpoch, configRevision: 0, conversation: { type: "private", peerId: "10002" },
+      senderId: "10002", text: "hello", timestampMs: 123, attachments: [{ kind: "image", mediaId: "handle", mime: "image/png" }],
+    });
+    const identity = { kind: "event", apiVersion: { major: 1, minor: 0 }, instanceId: "instance", runtimeEpoch: 5 };
+    try {
+      await endpoint.receive(request("hello", {}));
+      await endpoint.receive(request("initialize", initialize));
+      await endpoint.receive(request("start", {}));
+      for (const outcome of ["accepted", "busy", "rejected-policy", "unsupported", "duplicate", "stale-instance"] as const) {
+        const payload = message(outcome);
+        let settled = false;
+        const waiting = Promise.resolve(session.onInbound(payload)).then(() => { settled = true; });
+        expect(output.at(-1)).toEqual({ ...identity, event: "inbound", payload });
+        await Promise.resolve();
+        expect(settled).toBe(false);
+        await endpoint.receive(request("ackInbound", { eventId: outcome, outcome }, "ack_" + outcome));
+        expect(output.at(-1)).toMatchObject({ ok: true, payload: {} });
+        await waiting;
+      }
+      const timeout = session.onInbound(message("timed"));
+      await vi.advanceTimersByTimeAsync(30_000);
+      await timeout;
+      await endpoint.receive(request("ackInbound", { eventId: "timed", outcome: "accepted" }, "lateAck"));
+      expect(output.at(-1)).toMatchObject({ ok: true, payload: {} });
+      const old = session.onInbound(message("old"));
+      // Replacement invalidates the old socket before the next login finishes.
+      session.onConnectionReset!();
+      await expect(session.onInbound(message("during_login"))).rejects.toThrow("stale");
+      session.onStatus!({ phase: "waiting-backend" });
+      await expect(session.onInbound(message("late"))).rejects.toThrow("stale");
+      session.onStatus!({ phase: "running", selfId: "10001", connectionEpoch: 2 });
+      await expect(session.onInbound(message("late"))).rejects.toThrow("stale");
+      const before = output.length;
+      session.onCapabilities!(TEXT_CAPABILITIES, 1);
+      session.onStatus!({ phase: "running", selfId: "10001", connectionEpoch: 1 });
+      expect(output).toHaveLength(before);
+      const current = session.onInbound(message("current", 2));
+      await expect(session.onInbound(message("current", 2))).rejects.toThrow("duplicate");
+      await endpoint.receive(request("stop", {}));
+      await Promise.all([old, current]);
+      expect(output.at(-2)).toEqual({ ...identity, event: "capability-changed", payload: TEXT_CAPABILITIES });
+      await expect(session.onInbound(message("after_stop", 2))).rejects.toThrow("stale");
+      expect(output.filter(v => v.kind === "event" && v.event === "inbound")).toHaveLength(9);
+      expect(vi.getTimerCount()).toBe(0);
+      await endpoint.receive(request("start", {}, "restart"));
+      session.onStatus!({ phase: "running", selfId: "10001", connectionEpoch: 3 });
+      const closing = session.onInbound(message("closing", 3));
+      await endpoint.close();
+      await closing;
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { await endpoint.close(); vi.useRealTimers(); }
+  });
   it.each([
     { phase: "running" as const, selfId: "10001", connectionEpoch: -1 },
     { phase: "waiting-backend" as const, unexpected: () => undefined },

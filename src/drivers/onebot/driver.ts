@@ -1,9 +1,18 @@
-import { validateRequestPayload, validateResponsePayload, type QqBackendStatus, type QqRequestPayloads, type QqCapabilitySnapshot } from "../../contract";
+import { randomUUID } from "node:crypto";
+import { validateRequestPayload, validateResponsePayload, type QqBackendStatus, type QqRequestPayloads, type QqCapabilitySnapshot, type QqInboundMessageV1 } from "../../contract";
+import type { DriverEvents, QfcaEvent } from "../../core/event/bus";
 import { UnsupportedDriverOperationError, type Driver, type DriverOperation, type DriverStatus } from "../../core/driver/types";
 import type { CapabilityDescriptor } from "../../core/capability/types";
 import { QqOneBotSession, TEXT_CAPABILITIES, type QqSessionOptions } from "../../runtime/session";
 
 export const ONEBOT_DRIVER_ID = "onebot";
+
+export type OneBotEvent = QfcaEvent<{
+  "message.received": QqInboundMessageV1;
+  "account.status.changed": QqBackendStatus;
+  "driver.capabilities.changed": QqCapabilitySnapshot;
+}>;
+type DriverOptions = Omit<QqSessionOptions, "onInbound" | "onStatus" | "onCapabilities" | "onConnectionReset">;
 
 type Session = Pick<QqOneBotSession, "start" | "stop" | "quiesce" | "send">
   & Partial<Pick<QqOneBotSession, "getStatus" | "getCapabilities" | "mediaBeginUpload" | "mediaWrite" | "mediaRead" | "mediaRelease">>;
@@ -40,16 +49,28 @@ export class OneBotDriver implements Driver {
   private readonly messagingAuthorized: boolean;
   private readonly mediaAuthorized: boolean;
 
-  constructor(options: QqSessionOptions, factory: SessionFactory = (value) => new QqOneBotSession(value)) {
+  constructor(options: DriverOptions, private readonly events: DriverEvents<OneBotEvent>,
+    factory: SessionFactory = (value) => new QqOneBotSession(value)) {
     this.messagingAuthorized = options.config.allowedPrivateUserIds.length > 0 || options.config.allowedGroupIds.length > 0;
     this.mediaAuthorized = this.messagingAuthorized && options.mediaTransfer === "chunked-v1";
-    this.session = factory({ ...options, onStatus: (status) => {
-      this.status = structuredClone(status);
-      this.statusRevision++;
-      options.onStatus?.(status);
-    }, onCapabilities: (capabilities) => {
-      this.capabilities = structuredClone(capabilities);
-      options.onCapabilities?.(capabilities);
+    const source = { driverId: this.id, accountId: options.config.expectedSelfId };
+    this.session = factory({ ...options, onConnectionReset: () => { events.setEpoch(undefined); }, onInbound: async (message) => {
+      const result = await events.publish({ ...source, accountId: message.selfId, eventId: message.eventId,
+        event: "message.received", timestamp: message.timestampMs, connectionEpoch: message.connectionEpoch, payload: message }, "reliable");
+      // Only an event actually handed to the host transfers ownership of inbound media.
+      if (result !== "acked" && result !== "timeout" && result !== "released") throw new Error(`Inbound delivery: ${result}`);
+    }, onStatus: (status) => {
+      const epoch = status.phase === "running" ? status.connectionEpoch : undefined;
+      if (events.setEpoch(epoch)) {
+        this.status = structuredClone(status);
+        this.statusRevision++;
+      }
+      void events.publish({ ...source, eventId: randomUUID(), event: "account.status.changed", timestamp: Date.now(),
+        connectionEpoch: epoch, payload: status }, "best-effort");
+    }, onCapabilities: (capabilities, epoch) => {
+      if (events.acceptsEpoch(epoch)) this.capabilities = structuredClone(capabilities);
+      void events.publish({ ...source, eventId: randomUUID(), event: "driver.capabilities.changed", timestamp: Date.now(),
+        connectionEpoch: epoch, payload: capabilities }, "best-effort");
     } });
   }
 
@@ -59,7 +80,9 @@ export class OneBotDriver implements Driver {
     // Cache only valid snapshots; a null result tells the manager to roll back.
     // A newer status event may also arrive before the startup snapshot resolves.
     const result = driverStatus(status);
-    if (revision === this.statusRevision && result) this.status = structuredClone(status);
+    if (revision === this.statusRevision && result) {
+      if (this.events.setEpoch(status.phase === "running" ? status.connectionEpoch : undefined)) this.status = structuredClone(status);
+    }
     return result;
   }
 
@@ -78,6 +101,7 @@ export class OneBotDriver implements Driver {
 
   quiesce(): void { this.session.quiesce(); }
   async stop(): Promise<void> {
+    this.events.release();
     await this.session.stop();
     this.status = { phase: "waiting-backend" };
     this.capabilities = structuredClone(TEXT_CAPABILITIES);

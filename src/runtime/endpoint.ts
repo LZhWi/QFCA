@@ -1,12 +1,12 @@
 import {
   QQ_API_SUPPORT, validateEnvelope, validateResponsePayload,
   type QqRequest, type QqResponse, type QqEvent, type QqRuntimeErrorCode,
-  type QqInboundMessageV1,
 } from "../contract";
 import { TEXT_CAPABILITIES } from "./session";
 import { DriverManager } from "../core/driver/manager";
 import { UnsupportedDriverOperationError } from "../core/driver/types";
-import { OneBotDriver, ONEBOT_DRIVER_ID, legacyStatus, oneBotOperation, type SessionFactory } from "../drivers/onebot/driver";
+import { OneBotDriver, ONEBOT_DRIVER_ID, legacyStatus, oneBotOperation, type SessionFactory, type OneBotEvent } from "../drivers/onebot/driver";
+import { EventBus, eventDiagnostics, type DriverEvents } from "../core/event/bus";
 
 // package metadata is copied into the signed payload. A rehearsal version is
 // explicit and never silently derived by stripping the development suffix.
@@ -24,7 +24,8 @@ export class QqProtocolEndpoint {
   private pending = 0;
   private pendingControl = 0;
   private lifecycle: Promise<unknown> = Promise.resolve();
-  private inboundAcks = new Map<string, () => void>();
+  private readonly bus = new EventBus<OneBotEvent>(event => this.dispatch(event));
+  private oneBotEvents?: DriverEvents<OneBotEvent>;
 
   constructor(
     private readonly output: (message: QqResponse | QqEvent) => void,
@@ -68,15 +69,18 @@ export class QqProtocolEndpoint {
           case "hello": payload = { moduleId: "qfca", moduleVersion: MODULE_VERSION, apiSupport: { ...QQ_API_SUPPORT } }; break;
           case "initialize": {
             if (this.drivers.getDriver(ONEBOT_DRIVER_ID)) { this.respond(request, "invalid-request"); return; }
+            const events = this.bus.register(ONEBOT_DRIVER_ID, request.payload.config.expectedSelfId);
+            this.oneBotEvents = events;
             try {
               this.drivers.register(new OneBotDriver({
                 config: request.payload.config, accessToken: request.payload.credentials.accessToken,
                 runtimeEpoch: request.runtimeEpoch, mediaTransfer: request.payload.mediaTransfer,
-                onInbound: (message) => this.inbound(message),
-                onCapabilities: (capabilities) => this.event("capability-changed", capabilities),
-                onStatus: (status) => this.event("status", status),
-              }, this.factory));
-            } catch { this.respond(request, "invalid-request"); return; }
+                onDiagnostic: reason => eventDiagnostics.publish({ driverId: ONEBOT_DRIVER_ID, reason }),
+              }, events, this.factory));
+            } catch {
+              events.close(); this.oneBotEvents = undefined;
+              this.respond(request, "invalid-request"); return;
+            }
             payload = { capabilities: structuredClone(TEXT_CAPABILITIES) };
             break;
           }
@@ -102,7 +106,6 @@ export class QqProtocolEndpoint {
           }
           case "stop": {
             this.started = false;
-            this.releaseInbound();
             if (this.drivers.getDriver(ONEBOT_DRIVER_ID)) await this.drivers.stopDriver(ONEBOT_DRIVER_ID);
             payload = {}; break;
           }
@@ -110,7 +113,7 @@ export class QqProtocolEndpoint {
             // ACK releases transport pressure only, not a full agent turn.
             // No ACK outcome triggers automatic replay or QQ backend action.
             if (!this.drivers.getDriver(ONEBOT_DRIVER_ID)) { this.respond(request, "not-initialized"); return; }
-            this.inboundAcks.get(request.payload.eventId)?.();
+            this.oneBotEvents?.ack(request.payload.eventId);
             payload = {}; break;
           }
           case "ping": payload = {}; break;
@@ -140,24 +143,17 @@ export class QqProtocolEndpoint {
     if (!validateEnvelope(envelope)) throw new Error("Invalid module event");
     this.output(envelope as QqEvent);
   }
-  private inbound(message: QqInboundMessageV1): Promise<void> {
-    if (this.closed || this.inboundAcks.size >= 64 || this.inboundAcks.has(message.eventId)) return Promise.resolve();
-    return new Promise<void>((resolve, reject) => {
-      const finish = () => { clearTimeout(timeout); this.inboundAcks.delete(message.eventId); resolve(); };
-      const timeout = setTimeout(finish, 30_000);
-      timeout.unref();
-      this.inboundAcks.set(message.eventId, finish);
-      try { this.event("inbound", message); }
-      catch (error) { finish(); reject(error); }
-    });
-  }
-  private releaseInbound(): void {
-    for (const finish of this.inboundAcks.values()) finish();
+  private dispatch(event: OneBotEvent): "handled" | "await-ack" {
+    switch (event.event) {
+      case "message.received": this.event("inbound", event.payload); return "await-ack";
+      case "account.status.changed": this.event("status", event.payload); return "handled";
+      case "driver.capabilities.changed": this.event("capability-changed", event.payload); return "handled";
+    }
   }
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
-    this.releaseInbound();
+    this.oneBotEvents?.close();
     await this.lifecycle;
     if (this.drivers.getDriver(ONEBOT_DRIVER_ID)) await this.drivers.disposeDriver(ONEBOT_DRIVER_ID);
   }

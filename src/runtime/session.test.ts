@@ -15,7 +15,7 @@ async function freePort(): Promise<number> {
 type Action = { action: string; echo: string; params: Record<string, unknown> };
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
-async function fixture(response?: (action: Action, socket: WebSocket) => boolean, selfId = "10001", onInbound?: (message: QqInboundMessageV1) => Promise<void>, controls: Pick<QqSessionOptions, "sendBudgetMs" | "sendDelayMs" | "actionTimeoutMs" | "mediaTransfer" | "normalizationBudgetMs"> = {}) {
+async function fixture(response?: (action: Action, socket: WebSocket) => boolean, selfId = "10001", onInbound?: (message: QqInboundMessageV1) => Promise<void>, controls: Pick<QqSessionOptions, "sendBudgetMs" | "sendDelayMs" | "actionTimeoutMs" | "mediaTransfer" | "normalizationBudgetMs" | "onDiagnostic"> = {}) {
   const inbound: QqInboundMessageV1[] = [];
   const config: QqRuntimeConfig = { configRevision: 3, listen: { host: "127.0.0.1", port: await freePort() },
     expectedSelfId: "10001", allowedPrivateUserIds: ["10002"], allowedGroupIds: ["20001"], groupRequireMention: true };
@@ -174,6 +174,29 @@ describe("QqOneBotSession", () => {
     await Promise.all([f.session.start(), f.session.start()]);
     expect(f.session.info?.port).toBe(f.config.listen.port);
     await Promise.all([f.session.stop(), f.session.stop()]);
+  });
+  it("releases old socket backlogs across reconnects while preserving the outstanding host ACK", async () => {
+    let ack!: () => void;
+    const pending = new Promise<void>(resolve => { ack = resolve; });
+    const report = vi.fn();
+    const f = await fixture(undefined, "10001", async message => {
+      if (message.backendMessageId === "5001") await pending;
+    }, { onDiagnostic: report });
+    try {
+      let socket = f.socket;
+      for (const epoch of [1, 2]) {
+        report.mockClear();
+        for (let i = 0; i < 65; i++) socket.send(JSON.stringify(f.message({ message_id: 5001 + i })));
+        await vi.waitFor(() => expect(report).toHaveBeenCalledWith("overloaded"));
+        socket = await f.connect();
+        await vi.waitFor(() => expect(f.session.getStatus()).toMatchObject({ connectionEpoch: epoch + 1 }));
+        expect(report.mock.calls.filter(([code]) => code === "stale")).toHaveLength(epoch === 1 ? 63 : 64);
+      }
+      socket.send(JSON.stringify(f.message({ message_id: 6000 })));
+      expect(f.inbound.map(m => m.backendMessageId)).toEqual(["5001"]);
+      ack();
+      await vi.waitFor(() => expect(f.inbound.map(m => m.backendMessageId)).toEqual(["5001", "6000"]));
+    } finally { ack(); }
   });
   it("does not let an old host callback block the next listener generation", async () => {
     const f = await fixture(undefined, "10001", async (message) => {
