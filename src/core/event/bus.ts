@@ -75,8 +75,18 @@ export class DriverEvents<E extends QfcaEvent> {
     let settle!: (result: Settlement) => void;
     const completion = new Promise<Settlement>(resolve => { settle = resolve; });
     let timer: NodeJS.Timeout | undefined;
+    let remembered = false;
+    const remember = () => {
+      if (remembered) return;
+      remembered = true;
+      this.seen.delete(eventId);
+      if (this.seen.size >= 4096) this.seen.delete(this.seen.keys().next().value!);
+      this.seen.set(eventId, now + 10 * 60_000);
+    };
     const finish = (result: Settlement) => {
       clearTimeout(timer);
+      // A synchronous ACK confirms delivery even if dispatch subsequently throws.
+      if (result === "acked") remember();
       this.pending.delete(eventId);
       this.count[policy]--;
       settle(result);
@@ -85,22 +95,18 @@ export class DriverEvents<E extends QfcaEvent> {
     };
     this.pending.set(eventId, finish);
     this.count[policy]++;
-    this.seen.delete(eventId);
-    if (this.seen.size >= 4096) this.seen.delete(this.seen.keys().next().value!);
-    this.seen.set(eventId, now + 10 * 60_000);
     try {
       const disposition = this.dispatch(event);
       // A synchronous dispatcher can ACK, stop or close the source before returning.
       if (this.pending.get(eventId) === finish) {
+        // Only dispatched events consume history; pending already prevents reentrant duplicates.
+        remember();
         if (disposition === "handled") finish("acked");
         else timer = setTimeout(() => finish("timeout"), 30_000).unref();
       }
     } catch (error) {
-      if (this.pending.get(eventId) === finish) {
-        // Allow retry after failed dispatch without touching a synchronously settled event.
-        this.seen.delete(eventId);
-        finish("dispatch-failed");
-      } else report("dispatch-failed");
+      if (this.pending.get(eventId) === finish) finish("dispatch-failed");
+      else report("dispatch-failed");
       throw error;
     }
     return completion;

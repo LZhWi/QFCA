@@ -175,10 +175,12 @@ describe("QqOneBotSession", () => {
     expect(f.session.info?.port).toBe(f.config.listen.port);
     await Promise.all([f.session.stop(), f.session.stop()]);
   });
-  it("releases old socket backlogs across reconnects while preserving the outstanding host ACK", async () => {
+  it.each([false, true])("releases old socket backlogs across reconnects while preserving the outstanding host ACK (diagnostics throw: %s)", async (throwDiagnostic) => {
     let ack!: () => void;
     const pending = new Promise<void>(resolve => { ack = resolve; });
-    const report = vi.fn();
+    const report = vi.fn((code: string) => {
+      if (throwDiagnostic && code === "stale") throw new Error("diagnostic failed");
+    });
     const f = await fixture(undefined, "10001", async message => {
       if (message.backendMessageId === "5001") await pending;
     }, { onDiagnostic: report });
@@ -210,6 +212,30 @@ describe("QqOneBotSession", () => {
     await vi.waitFor(() => expect(f.session.getStatus()).toMatchObject({ connectionEpoch: 2 }));
     replacement.send(JSON.stringify(f.message({ message_id: 5002 })));
     await vi.waitFor(() => expect(f.inbound).toHaveLength(2));
+  });
+  it("settles all queued receives and stops even when stale diagnostics throw", async () => {
+    let ack!: () => void;
+    const pending = new Promise<void>(resolve => { ack = resolve; });
+    const report = vi.fn((code: string) => {
+      if (code === "stale") throw new Error("diagnostic failed");
+    });
+    const f = await fixture(undefined, "10001", async message => {
+      if (message.backendMessageId === "5001") await pending;
+    }, { onDiagnostic: report });
+    try {
+      for (let i = 0; i < 65; i++) f.socket.send(JSON.stringify(f.message({ message_id: 5001 + i })));
+      await vi.waitFor(() => expect(report).toHaveBeenCalledWith("overloaded"));
+      expect(f.inbound.map(m => m.backendMessageId)).toEqual(["5001"]);
+      await expect(f.session.stop()).resolves.toBeUndefined();
+      expect(report.mock.calls.filter(([code]) => code === "stale")).toHaveLength(63);
+      expect(f.session.info).toBeNull();
+      expect(f.session.getStatus()).toEqual({ phase: "waiting-backend" });
+      await f.session.start();
+      const replacement = await f.connect();
+      await vi.waitFor(() => expect(f.session.getStatus()).toMatchObject({ connectionEpoch: 2 }));
+      replacement.send(JSON.stringify(f.message({ message_id: 6000 })));
+      await vi.waitFor(() => expect(f.inbound.map(m => m.backendMessageId)).toEqual(["5001", "6000"]));
+    } finally { ack(); }
   });
   it("caps in-flight action timeout by the total send budget", async () => {
     const f = await fixture((action) => action.action.startsWith("send_"), "10001", undefined, { sendBudgetMs: 30, actionTimeoutMs: 1000 });

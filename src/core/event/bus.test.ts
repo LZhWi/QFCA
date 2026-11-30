@@ -135,6 +135,27 @@ describe("bounded driver event delivery", () => {
     } finally { source.close(); }
   });
 
+  it("retains the full deduplication history when a new dispatch fails", async () => {
+    vi.useFakeTimers();
+    const dispatch = vi.fn((event: Feed) => {
+      if (event.eventId === "fail") throw new Error("output failed");
+      return "handled" as const;
+    });
+    const source = new EventBus<Feed>(dispatch).register("a", "a-account");
+    try {
+      for (let i = 0; i < 4096; i++) {
+        expect(await source.publish(feed("a", String(i)), "reliable")).toBe("acked");
+      }
+      expect(() => source.publish(feed("a", "fail"), "reliable")).toThrow("output failed");
+      expect(await source.publish(feed("a", "0"), "reliable")).toBe("duplicate");
+      expect(await source.publish(feed("a", "4095"), "reliable")).toBe("duplicate");
+      expect(dispatch).toHaveBeenCalledTimes(4097);
+      expect(await source.publish(feed("a", "new"), "reliable")).toBe("acked");
+      expect(await source.publish(feed("a", "0"), "reliable")).toBe("acked");
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { source.close(); }
+  });
+
   it("bounds registration and history, and frees slots on synchronous ACK, output failure or close", async () => {
     vi.useFakeTimers();
     const bus = new EventBus<Feed>(event => {

@@ -97,7 +97,7 @@ export class QqOneBotSession {
       },
       onClientDisconnected: () => { this.invalidateConnection(); this.spool.revoke(); this.capabilities = structuredClone(TEXT_CAPABILITIES); this.options.onCapabilities?.(structuredClone(this.capabilities)); this.client = null; this.setStatus({ phase: "waiting-backend" }); },
       onEvent: (event, client) => this.receive(event, client),
-      onError: (code) => options.onDiagnostic?.(code),
+      onError: (code) => this.reportDiagnostic(code),
     });
     if (!validateCapabilitySnapshot(TEXT_CAPABILITIES)) throw new Error("Invalid built-in capability declaration");
   }
@@ -123,11 +123,14 @@ export class QqOneBotSession {
     return next;
   }
   quiesce(): void { this.accepting = false; }
+  private reportDiagnostic(code: Parameters<NonNullable<QqSessionOptions["onDiagnostic"]>>[0]): void {
+    try { this.options.onDiagnostic?.(code); } catch { /* Diagnostics must not interrupt session cleanup or delivery. */ }
+  }
   private invalidateConnection(): void {
     this.options.onConnectionReset?.();
     for (const work of this.waitingReceives.splice(0)) {
       work.discard();
-      this.options.onDiagnostic?.("stale");
+      this.reportDiagnostic("stale");
     }
   }
   stop(): Promise<void> {
@@ -168,14 +171,14 @@ export class QqOneBotSession {
     const processMessage = async () => {
       if (hasMedia && mediaProbe) await mediaProbe;
       if (!this.accepting || generation !== this.generation || this.client !== client || this.server.client !== client) {
-        this.options.onDiagnostic?.("stale"); return;
+        this.reportDiagnostic("stale"); return;
       }
       const now = Date.now();
       for (const [id, expires] of this.seen) if (expires <= now) this.seen.delete(id);
       const eventId = oneBotMessageEventId(value, this.config.expectedSelfId);
       // Delivery is serial, so even duplicates queued during the first
       // download are dropped before allocating any new media handles.
-      if (this.seen.has(eventId)) { this.options.onDiagnostic?.("duplicate"); return; }
+      if (this.seen.has(eventId)) { this.reportDiagnostic("duplicate"); return; }
       // Until successful host delivery, this receive owns every resolved handle.
       // Normalization may fail after downloads (for example placeholder overflow).
       const downloaded: string[] = [];
@@ -194,7 +197,7 @@ export class QqOneBotSession {
           } } : {}),
         });
         if (!this.accepting || generation !== this.generation || epoch !== this.connectionEpoch || this.server.client !== client) {
-          this.options.onDiagnostic?.("stale"); return;
+          this.reportDiagnostic("stale"); return;
         }
         if (this.seen.size >= 4096) this.seen.delete(this.seen.keys().next().value!);
         this.seen.set(message.eventId, Date.now() + 10 * 60_000);
