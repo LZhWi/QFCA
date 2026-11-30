@@ -96,6 +96,7 @@ export class DriverEvents<E extends QfcaEvent> {
 
     let settle!: (result: Settlement) => void;
     const completion = new Promise<Settlement>(resolve => { settle = resolve; });
+    let settlement: Settlement | undefined;
     let timer: NodeJS.Timeout | undefined;
     let remembered = false;
     const remember = () => {
@@ -107,6 +108,7 @@ export class DriverEvents<E extends QfcaEvent> {
     };
     const finish = (result: Settlement) => {
       clearTimeout(timer);
+      settlement = result;
       // A synchronous ACK confirms delivery even if dispatch subsequently throws.
       if (result === "acked") remember();
       this.pending.delete(eventId);
@@ -129,6 +131,8 @@ export class DriverEvents<E extends QfcaEvent> {
     } catch (error) {
       if (this.pending.get(eventId) === finish) finish("dispatch-failed");
       else report("dispatch-failed");
+      // A host that already ACKed owns the delivered event, even if output then throws.
+      if (settlement === "acked") return completion;
       throw error;
     }
     return completion;

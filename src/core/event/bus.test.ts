@@ -119,7 +119,7 @@ describe("bounded driver event delivery", () => {
     } finally { source.close(); }
   });
 
-  it("preserves deduplication if dispatch throws after a synchronous ACK", async () => {
+  it("returns the synchronous ACK and preserves deduplication if dispatch then throws", async () => {
     vi.useFakeTimers();
     const dispatch = vi.fn((event: Feed) => {
       source.ack(event.eventId);
@@ -127,11 +127,24 @@ describe("bounded driver event delivery", () => {
     });
     const source = new EventBus<Feed>(dispatch).register("a", "a-account");
     const event = feed("a", "ack-before-error");
+    const report = vi.fn();
+    eventDiagnostics.subscribe(report);
     try {
-      expect(() => source.publish(event, "reliable")).toThrow("output failed after ACK");
+      expect(await source.publish(event, "reliable")).toBe("acked");
+      expect(report).toHaveBeenCalledWith(expect.objectContaining({ reason: "dispatch-failed", eventId: event.eventId }), "qfca.events");
       expect(await source.publish(event, "reliable")).toBe("duplicate");
       expect(dispatch).toHaveBeenCalledTimes(1);
       expect(vi.getTimerCount()).toBe(0);
+    } finally { source.close(); eventDiagnostics.unsubscribe(report); }
+  });
+
+  it("does not treat a synchronous release followed by a dispatch error as an ACK", () => {
+    const source = new EventBus<Feed>(() => {
+      source.release();
+      throw new Error("output failed after release");
+    }).register("a", "a-account");
+    try {
+      expect(() => source.publish(feed("a", "released"), "reliable")).toThrow("output failed after release");
     } finally { source.close(); }
   });
 

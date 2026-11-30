@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import { QqOneBotSession, TEXT_CAPABILITIES, type QqSessionOptions } from "./session";
-import { validateInboundMessage, type QqRuntimeConfig, type QqInboundMessageV1, type QqSendRequestV1, type QqMedia } from "../contract";
+import { QqProtocolEndpoint } from "./endpoint";
+import { validateInboundMessage, type QqRuntimeConfig, type QqInboundMessageV1, type QqSendRequestV1, type QqMedia, type QqEnvelope, type QqMethod, type QqRequestPayloads } from "../contract";
 
 async function freePort(): Promise<number> {
   const server = createServer();
@@ -711,6 +712,62 @@ it('host rejection releases all current media and preserves earlier delivery', a
  for (const a of f.inbound[1].attachments!) expect(() => f.session.mediaRead({connectionEpoch:1,mediaId:a.mediaId,eventId:f.inbound[1].eventId,offset:0,limit:65536})).toThrow();
  const reserved = Array.from({length:254},(_,i) => f.session.mediaBeginUpload({connectionEpoch:1,operationId:`qa_${i}`,conversation:{type:'private',peerId:'10002'},media:{kind:'file',size:1},sha256:'0'.repeat(64)}));
  for(const r of reserved) f.session.mediaRelease({connectionEpoch:1,...r});
+});
+
+it("preserves ACKed attachment ownership when the endpoint output subsequently throws", async () => {
+  const port = await freePort();
+  const output: QqEnvelope[] = [];
+  const inbound: QqInboundMessageV1[] = [];
+  const acks: Promise<boolean>[] = [];
+  const request = <K extends QqMethod>(method: K, payload: QqRequestPayloads[K], id: string = method) => ({
+    kind: "request", apiVersion: { major: 1, minor: 0 }, instanceId: "media-test", runtimeEpoch: 1,
+    requestId: id, method, payload,
+  });
+  const endpoint = new QqProtocolEndpoint(value => {
+    output.push(value);
+    if (value.kind !== "event" || value.event !== "inbound") return;
+    const message = value.payload;
+    inbound.push(message);
+    if (message.backendMessageId !== "5002") {
+      acks.push(endpoint.receive(request("ackInbound", { eventId: message.eventId, outcome: "accepted" }, "ack_" + message.backendMessageId)));
+    }
+    if (message.backendMessageId !== "5003") throw new Error("output failed");
+  });
+  let socket: WebSocket | undefined;
+  try {
+    await endpoint.receive(request("hello", {}));
+    await endpoint.receive(request("initialize", {
+      config: { configRevision: 1, listen: { host: "127.0.0.1", port }, expectedSelfId: "10001",
+        allowedPrivateUserIds: ["10002"], allowedGroupIds: [], groupRequireMention: true },
+      credentials: { accessToken: "test-secret" }, mediaTransfer: "chunked-v1",
+    }));
+    await endpoint.receive(request("start", {}));
+    const peer = socket = new WebSocket("ws://127.0.0.1:" + port + "/onebot/v11/ws", {
+      headers: { Authorization: "Bearer test-secret", "X-Self-ID": "10001" },
+    });
+    const backend = napcatFake();
+    peer.on("message", raw => {
+      const action = JSON.parse(raw.toString()) as Action;
+      if (!backend(action, peer)) peer.send(JSON.stringify({ status: "ok", retcode: 0, echo: action.echo, data: { user_id: "10001" } }));
+    });
+    await new Promise<void>((resolve, reject) => { peer.once("open", resolve); peer.once("error", reject); });
+    await vi.waitFor(() => expect(output.some(value => value.kind === "event" && value.event === "capability-changed" && value.payload.backend.napcatStream)).toBe(true));
+    for (const messageId of [5001, 5002, 5003]) {
+      peer.send(JSON.stringify({ post_type: "message", self_id: 10001, user_id: 10002, message_type: "private", message_id: messageId,
+        message: messageId === 5003 ? "barrier" : [{ type: "image", data: { file: "fixture" } }] }));
+    }
+    await vi.waitFor(() => expect(inbound.map(message => message.backendMessageId)).toEqual(["5001", "5002", "5003"]));
+    expect(await Promise.all(acks)).toEqual([true, true]);
+    expect(output).toContainEqual(expect.objectContaining({ kind: "response", responseTo: "ack_5001", ok: true }));
+    for (const message of inbound.slice(0, 2)) {
+      expect(message.attachments).toHaveLength(1);
+      await endpoint.receive(request("mediaRead", { connectionEpoch: message.connectionEpoch, eventId: message.eventId,
+        mediaId: message.attachments![0].mediaId, offset: 0, limit: 65536 }, "read_" + message.backendMessageId));
+    }
+    expect(output).toContainEqual(expect.objectContaining({ kind: "response", responseTo: "read_5001", ok: true,
+      payload: { data: Buffer.from("download bytes").toString("base64"), eof: true } }));
+    expect(output).toContainEqual(expect.objectContaining({ kind: "response", responseTo: "read_5002", ok: false, error: { code: "internal" } }));
+  } finally { socket?.terminate(); await endpoint.close(); }
 });
 it('quiesce during second download releases earlier and partial handles', async () => {
  let quiesce: (()=>void)|undefined;
