@@ -25,6 +25,7 @@ export interface QqSessionOptions {
   mediaTransfer?: "chunked-v1";
   onInbound: (message: QqInboundMessageV1) => void | Promise<void>;
   onCapabilities?: (capabilities: QqCapabilitySnapshot, connectionEpoch?: number) => void;
+  /** Invoked synchronously before old connection work is discarded. */
   onConnectionReset?: () => void;
   onStatus?: (status: QqBackendStatus) => void;
   onDiagnostic?: (code: "transport" | "handshake" | "event" | "overloaded" | "stale" | "duplicate") => void;
@@ -124,10 +125,17 @@ export class QqOneBotSession {
   }
   quiesce(): void { this.accepting = false; }
   private reportDiagnostic(code: Parameters<NonNullable<QqSessionOptions["onDiagnostic"]>>[0]): void {
-    try { this.options.onDiagnostic?.(code); } catch { /* Diagnostics must not interrupt session cleanup or delivery. */ }
+    try {
+      const result = this.options.onDiagnostic?.(code);
+      // TypeScript permits async functions in void callbacks; observe their rejections too.
+      if (result !== undefined) void Promise.resolve(result).catch(() => undefined);
+    } catch { /* Diagnostics must not interrupt session cleanup or delivery. */ }
   }
   private invalidateConnection(): void {
-    this.options.onConnectionReset?.();
+    try {
+      const result = this.options.onConnectionReset?.();
+      if (result !== undefined) void Promise.resolve(result).catch(() => this.reportDiagnostic("event"));
+    } catch { this.reportDiagnostic("event"); }
     for (const work of this.waitingReceives.splice(0)) {
       work.discard();
       this.reportDiagnostic("stale");

@@ -15,7 +15,7 @@ async function freePort(): Promise<number> {
 type Action = { action: string; echo: string; params: Record<string, unknown> };
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
-async function fixture(response?: (action: Action, socket: WebSocket) => boolean, selfId = "10001", onInbound?: (message: QqInboundMessageV1) => Promise<void>, controls: Pick<QqSessionOptions, "sendBudgetMs" | "sendDelayMs" | "actionTimeoutMs" | "mediaTransfer" | "normalizationBudgetMs" | "onDiagnostic"> = {}) {
+async function fixture(response?: (action: Action, socket: WebSocket) => boolean, selfId = "10001", onInbound?: (message: QqInboundMessageV1) => Promise<void>, controls: Pick<QqSessionOptions, "sendBudgetMs" | "sendDelayMs" | "actionTimeoutMs" | "mediaTransfer" | "normalizationBudgetMs" | "onDiagnostic" | "onConnectionReset"> = {}) {
   const inbound: QqInboundMessageV1[] = [];
   const config: QqRuntimeConfig = { configRevision: 3, listen: { host: "127.0.0.1", port: await freePort() },
     expectedSelfId: "10001", allowedPrivateUserIds: ["10002"], allowedGroupIds: ["20001"], groupRequireMention: true };
@@ -82,6 +82,18 @@ describe("QqOneBotSession", () => {
     expect(f.inbound.every(validateInboundMessage)).toBe(true);
     expect(f.inbound[1]).toMatchObject({ conversation: { type: "group", groupId: "20001" }, text: "群消息", configRevision: 3 });
     expect(f.inbound[0]).not.toHaveProperty("channel");
+  });
+  it("continues delivery when duplicate-message diagnostics reject asynchronously", async () => {
+    const report = vi.fn();
+    const f = await fixture(undefined, "10001", undefined, { onDiagnostic: async code => {
+      report(code);
+      if (code === "duplicate") throw new Error("diagnostic failed");
+    } });
+    f.socket.send(JSON.stringify(f.message()));
+    f.socket.send(JSON.stringify(f.message()));
+    f.socket.send(JSON.stringify(f.message({ message_id: 5002 })));
+    await vi.waitFor(() => expect(f.inbound.map(m => m.backendMessageId)).toEqual(["5001", "5002"]));
+    expect(report).toHaveBeenCalledWith("duplicate");
   });
   it("delivers an ordinary plain message from the simulated backend", async () => {
     const f = await fixture();
@@ -175,15 +187,18 @@ describe("QqOneBotSession", () => {
     expect(f.session.info?.port).toBe(f.config.listen.port);
     await Promise.all([f.session.stop(), f.session.stop()]);
   });
-  it.each([false, true])("releases old socket backlogs across reconnects while preserving the outstanding host ACK (diagnostics throw: %s)", async (throwDiagnostic) => {
+  it.each(["none", "sync", "async"])("releases old socket backlogs across reconnects while preserving the outstanding host ACK (diagnostics: %s)", async (diagnosticFailure) => {
     let ack!: () => void;
     const pending = new Promise<void>(resolve => { ack = resolve; });
-    const report = vi.fn((code: string) => {
-      if (throwDiagnostic && code === "stale") throw new Error("diagnostic failed");
-    });
+    const report = vi.fn();
+    const onDiagnostic = (code: string) => {
+      report(code);
+      if (code === "stale" && diagnosticFailure === "sync") throw new Error("diagnostic failed");
+      if (code === "stale" && diagnosticFailure === "async") return Promise.reject(new Error("diagnostic failed"));
+    };
     const f = await fixture(undefined, "10001", async message => {
       if (message.backendMessageId === "5001") await pending;
-    }, { onDiagnostic: report });
+    }, { onDiagnostic });
     try {
       let socket = f.socket;
       for (const epoch of [1, 2]) {
@@ -213,21 +228,31 @@ describe("QqOneBotSession", () => {
     replacement.send(JSON.stringify(f.message({ message_id: 5002 })));
     await vi.waitFor(() => expect(f.inbound).toHaveLength(2));
   });
-  it("settles all queued receives and stops even when stale diagnostics throw", async () => {
+  it.each(["diagnostic-sync", "diagnostic-async", "reset-sync", "reset-async"])("settles all queued receives and stops even when callbacks fail: %s", async (failure) => {
     let ack!: () => void;
     const pending = new Promise<void>(resolve => { ack = resolve; });
-    const report = vi.fn((code: string) => {
-      if (code === "stale") throw new Error("diagnostic failed");
-    });
+    const report = vi.fn();
+    const onDiagnostic = (code: string) => {
+      report(code);
+      if (code === "stale" && failure === "diagnostic-sync") throw new Error("diagnostic failed");
+      if (code === "stale" && failure === "diagnostic-async") return Promise.reject(new Error("diagnostic failed"));
+    };
+    let failReset = false;
+    const reset = () => {
+      if (failReset && failure === "reset-sync") throw new Error("reset failed");
+      if (failReset && failure === "reset-async") return Promise.reject(new Error("reset failed"));
+    };
     const f = await fixture(undefined, "10001", async message => {
       if (message.backendMessageId === "5001") await pending;
-    }, { onDiagnostic: report });
+    }, { onDiagnostic, onConnectionReset: reset });
     try {
+      failReset = true;
       for (let i = 0; i < 65; i++) f.socket.send(JSON.stringify(f.message({ message_id: 5001 + i })));
       await vi.waitFor(() => expect(report).toHaveBeenCalledWith("overloaded"));
       expect(f.inbound.map(m => m.backendMessageId)).toEqual(["5001"]);
       await expect(f.session.stop()).resolves.toBeUndefined();
       expect(report.mock.calls.filter(([code]) => code === "stale")).toHaveLength(63);
+      if (failure.startsWith("reset")) await vi.waitFor(() => expect(report).toHaveBeenCalledWith("event"));
       expect(f.session.info).toBeNull();
       expect(f.session.getStatus()).toEqual({ phase: "waiting-backend" });
       await f.session.start();
@@ -235,7 +260,7 @@ describe("QqOneBotSession", () => {
       await vi.waitFor(() => expect(f.session.getStatus()).toMatchObject({ connectionEpoch: 2 }));
       replacement.send(JSON.stringify(f.message({ message_id: 6000 })));
       await vi.waitFor(() => expect(f.inbound.map(m => m.backendMessageId)).toEqual(["5001", "6000"]));
-    } finally { ack(); }
+    } finally { failReset = false; ack(); }
   });
   it("caps in-flight action timeout by the total send budget", async () => {
     const f = await fixture((action) => action.action.startsWith("send_"), "10001", undefined, { sendBudgetMs: 30, actionTimeoutMs: 1000 });

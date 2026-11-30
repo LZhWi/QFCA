@@ -14,11 +14,12 @@ describe("QqProtocolEndpoint", () => {
   it.each([false, true])("keeps inbound, ACK and lifecycle semantics with throwing diagnostic subscribers: %s", async (throwDiagnostics) => {
     vi.useFakeTimers();
     const throwing = vi.fn(() => { throw new Error("diagnostic subscriber failed"); });
-    const rejecting = vi.fn(async () => { throw new Error("diagnostic subscriber rejected"); });
+    const rejecting = vi.fn();
+    const rejectDiagnostic = async () => { rejecting(); throw new Error("diagnostic subscriber rejected"); };
     const observer = vi.fn();
     if (throwDiagnostics) {
       eventDiagnostics.subscribe(throwing);
-      eventDiagnostics.subscribe(rejecting);
+      eventDiagnostics.subscribe(rejectDiagnostic);
       eventDiagnostics.subscribe(observer);
     }
     const output: QqEnvelope[] = [];
@@ -93,7 +94,7 @@ describe("QqProtocolEndpoint", () => {
       }
     } finally {
       eventDiagnostics.unsubscribe(throwing);
-      eventDiagnostics.unsubscribe(rejecting);
+      eventDiagnostics.unsubscribe(rejectDiagnostic);
       eventDiagnostics.unsubscribe(observer);
       await endpoint.close(); vi.useRealTimers();
     }
