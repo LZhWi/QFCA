@@ -152,7 +152,7 @@ export class QqOneBotSession {
     // Preserve early attachments instead of permanently normalizing them as
     // unsupported. Capture this connection's probe, never a replacement's.
     const mediaProbe = this.mediaProbe;
-    const hasMedia = value.message.some((segment) => segment &&
+    const hasMedia = Array.isArray(value.message) && value.message.some((segment) => segment &&
       ["image", "mface", "record", "file", "video"].includes(segment.type));
     const next = this.receiveChain.then(async () => {
       if (hasMedia && mediaProbe) await mediaProbe;

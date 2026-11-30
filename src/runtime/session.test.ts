@@ -83,6 +83,16 @@ describe("QqOneBotSession", () => {
     expect(f.inbound[1]).toMatchObject({ conversation: { type: "group", groupId: "20001" }, text: "群消息", configRevision: 3 });
     expect(f.inbound[0]).not.toHaveProperty("channel");
   });
+  it("delivers an ordinary plain message from the simulated backend", async () => {
+    const f = await fixture();
+    f.socket.send(JSON.stringify(f.message({ message: "普通文本 🌸" })));
+    f.socket.send(JSON.stringify(f.message({ message_id: 5002, message: [{ type: "text", data: { text: "结构化文本" } }] })));
+    await vi.waitFor(() => expect(f.inbound).toHaveLength(2));
+    expect(f.inbound.map((message) => message.text)).toEqual(["普通文本 🌸", "结构化文本"]);
+    expect(f.inbound.every(validateInboundMessage)).toBe(true);
+    expect(f.inbound[0].attachments).toBeUndefined();
+    expect(f.inbound[0].mentions).toBeUndefined();
+  });
   it("requires the confirmed account after reconnect and increments connection epoch", async () => {
     const f = await fixture();
     expect(f.session.getStatus()).toMatchObject({ connectionEpoch: 1 });
