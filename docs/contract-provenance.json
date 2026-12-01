@@ -1,7 +1,7 @@
 {
   "repository": "LZhWi/Cyrene-Agent",
   "sourceDirectory": "src/shared/qq-module",
-  "baseCommit": "7b50077b13f2fa8f6035557afc6dfeef90068169",
+  "baseCommit": "a60f2ced4d1f0fd6281ec9f250984093402ae984",
   "companionBranch": "feat/pr4b-2-qq-ipc-1-1",
   "upstreamBaseCommit": "1f0af396ff626db471e5b9c582eabd7424baf49e",
   "status": "unpublished API 1.0/1.1 companion candidate; explicit negotiation and host binding; unchanged installation gates",
