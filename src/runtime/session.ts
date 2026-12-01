@@ -36,6 +36,8 @@ export interface QqSessionOptions {
 
 /** Internal driver wiring. Public session callbacks retain their IPC 1.0 library signatures. */
 export interface QqDriverSessionOptions extends QqSessionOptions {
+  /** Optional typed non-chat notification from a trusted driver/session. */
+  onDriverNotice?: (notice: import("../contract").QqDriverNotice, connectionEpoch: number) => void;
   /** Replaces the legacy capability callback for media probe results when the bus is connected. */
   onMediaCapabilities?: (capabilities: QqCapabilitySnapshot, connectionEpoch: number) => void;
   onEventDiagnostic?: (code: "stale" | "duplicate") => void;

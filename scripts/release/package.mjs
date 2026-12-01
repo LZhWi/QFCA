@@ -12,7 +12,7 @@ export const ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 export const DOMAIN = 'Cyrene/QFCA/package-manifest/v1\0';
 export const LIMITS = Object.freeze({ manifest: 256 * 1024, count: 2048, file: 32 * 1024 * 1024, total: 64 * 1024 * 1024, transport: 92 * 1024 * 1024 });
 export const ENTRY = 'dist/runtime/entry.js';
-export const API = Object.freeze({ major: 1, minMinor: 0, maxMinor: 0 });
+export const API = Object.freeze({ major: 1, minMinor: 0, maxMinor: 1 });
 export const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const fail = code => { throw new Error(code); };
 const integer = n => Number.isSafeInteger(n) && n >= 0;
@@ -148,7 +148,10 @@ export function buildCandidate(plan, { root = ROOT, cache } = {}) {
     for (const [path, expected] of Object.entries(contract.sha256 ?? {})) {
       if (!validPath(path) || digest(source(`src/contract/${path}`)) !== expected) fail('contract-provenance-mismatch');
     }
-    if (Object.keys(contract.sha256 ?? {}).length !== 9) fail('contract-provenance-mismatch');
+    const declaredContract = Object.keys(contract.sha256 ?? {}).sort();
+    const actualContract = [...sourceFiles.keys()].filter(path => path.startsWith('src/contract/') && path.endsWith('.ts'))
+      .map(path => path.slice('src/contract/'.length)).sort();
+    if (!actualContract.length || JSON.stringify(declaredContract) !== JSON.stringify(actualContract)) fail('contract-provenance-mismatch');
     const sourceInventory = inventory(sourceFiles);
     files.set('package.json', Buffer.from(JSON.stringify({ name: 'qfca', version: p.version, private: true, description: 'Unsigned QFCA offline candidate; no production trust configured',
       license: 'MIT', main: 'dist/index.js', types: 'dist/index.d.ts', engines: pkg.engines, dependencies: pkg.dependencies })));

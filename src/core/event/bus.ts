@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 export type QfcaEvent<P extends object = Record<string, unknown>> = {
   [K in keyof P & string]: {
     eventId: string; driverId: string; accountId: string; event: K;
@@ -8,7 +10,7 @@ export type QfcaEvent<P extends object = Record<string, unknown>> = {
 type Policy = "reliable" | "best-effort";
 type Settlement = "acked" | "timeout" | "released" | "dispatch-failed";
 type Refusal = "duplicate" | "backpressure" | "dropped" | "stale" | "closed" | "wrong-source" | "invalid";
-type Dispatcher<E> = (event: E) => "handled" | "await-ack";
+type Dispatcher<E> = (event: E, deliveryId: string) => "handled" | "await-ack";
 
 export interface EventDiagnostic {
   reason: string;
@@ -54,6 +56,7 @@ export class EventBus<E extends QfcaEvent = QfcaEvent> {
 
 export class DriverEvents<E extends QfcaEvent> {
   private readonly pending = new Map<string, (result: Settlement) => void>();
+  private readonly deliveries = new Map<string, (result: Settlement) => void>();
   private readonly count = { reliable: 0, "best-effort": 0 };
   private readonly seen = new Map<string, number>();
   private epoch?: number;
@@ -94,6 +97,7 @@ export class DriverEvents<E extends QfcaEvent> {
     if (this.pending.has(eventId) || (this.seen.get(eventId) ?? 0) > now) return refuse("duplicate");
     if (this.count[policy] >= quota[policy]) return refuse(policy === "reliable" ? "backpressure" : "dropped");
 
+    const deliveryId = randomUUID();
     let settle!: (result: Settlement) => void;
     const completion = new Promise<Settlement>(resolve => { settle = resolve; });
     let settlement: Settlement | undefined;
@@ -112,15 +116,17 @@ export class DriverEvents<E extends QfcaEvent> {
       // A synchronous ACK confirms delivery even if dispatch subsequently throws.
       if (result === "acked") remember();
       this.pending.delete(eventId);
+      this.deliveries.delete(deliveryId);
       this.count[policy]--;
       settle(result);
       if (!this.pending.size) this.drained?.();
       if (result !== "acked") report(result);
     };
     this.pending.set(eventId, finish);
+    this.deliveries.set(deliveryId, finish);
     this.count[policy]++;
     try {
-      const disposition = this.dispatch(event);
+      const disposition = this.dispatch(event, deliveryId);
       // A synchronous dispatcher can ACK, stop or close the source before returning.
       if (this.pending.get(eventId) === finish) {
         // Only dispatched events consume history; pending already prevents reentrant duplicates.
@@ -141,6 +147,11 @@ export class DriverEvents<E extends QfcaEvent> {
   ack(eventId: string): void {
     // Release owns settlement for the entire source, including synchronous diagnostic reentry.
     if (!this.releasing && !this.closed) this.pending.get(eventId)?.("acked");
+  }
+
+  /** The delivery token is scoped to this pending window; a later publication never reuses it. */
+  ackDelivery(deliveryId: string): void {
+    if (!this.releasing && !this.closed) this.deliveries.get(deliveryId)?.("acked");
   }
 
   /** Seal admission and share one wait for all previously dispatched ACKs or timeouts. */

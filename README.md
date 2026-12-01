@@ -23,6 +23,13 @@ Cyrene-Agent 的**独立可选 QQ 模块**，通过专属进程接口接入，�
 - 真实 QQ/NapCat、Windows 安装包和 Electron utilityProcess 端到端验收。CI 的假后端不等于真实 QQ 验证。
 - 主仓默认包移除旧 QQ 实现。此仓不修改主仓启动路径，也不自动切换用户账号或配置。
 
+## API 1.1 配套候选
+
+- 初次 hello 使用原封不动的 1.0 空载荷和 1.0 响应；支持范围为 1.0–1.1。双方支持 1.1 时，第二次 hello 在 1.0 帧中显式提交 hostApiSupport，响应返回 negotiatedVersion。首个非 hello 的 1.0 请求固定降级，协商后禁止混用版本，不在失败后尝试降级。
+- 1.1 初始化必须显式提供 driverBindings；首阶段仍只有 OneBot、一个已确认账号，绑定必须与 expectedSelfId 一致。listDrivers/getCapabilities/getDriverStatus/invoke 使用该绑定，不允许隐式选路或切换账号。invoke 的能力 ID、版本、操作名、输入和输出使用共享的封闭契约及 Driver 自身描述验证，不支持任意 OneBot action；旧 send/媒体方法在两版均保持原语义。
+- status/capability-changed 保留为即时控制通知；1.1 业务事件使用 driver-event（message.received 或受限 driver.notice），由 ackDelivery 单独确认每次投递。eventId 继续业务去重，deliveryId 每次发布独立生成，ACK 只释放该投递。晚到和重复 ACK 不结算新的投递；不自动重放。1.0 继续 inbound/ackInbound。
+- 非聊天事件仅为受限协议与合成验收，本版不实现其他后端或 QZone。离线候选的 API 范围与 hello 一致；不发布、不改生产信任/安装政策。
+
 ## Driver 事件交付
 
 内部 `QfcaEvent` 用 `driverId` 和 `accountId` 标识来源，`event` 决定 `payload` 的类型。每条事件携带 `eventId`、毫秒时间戳 `timestamp`，连接相关事件还携带产生它的 `connectionEpoch`。一个总线最多注册 8 个 Driver 实例，每个实例绑定一个账号。
@@ -32,7 +39,7 @@ Cyrene-Agent 的**独立可选 QQ 模块**，通过专属进程接口接入，�
 | 可靠消息 | 64 | 返回 `backpressure`，生产者保留事件，可以在释放容量后用同一 ID 再次提交。 |
 | 尽力交付的非消息事件 | 16 | 返回 `dropped` 并报告诊断。其他 Driver 和可靠消息的额度独立。 |
 
-总线按调用顺序同步派发，等待 ACK 的事件占用额度。满额时不创建额外等待队列。OneBot 会话沿用串行入站和 WebSocket 层的 64 条上限，宿主收到的仍是原始 `inbound` 载荷。任一合法 `ackInbound` 结果都释放等待，未知或迟到的 ACK 也返回空成功响应。30 秒未确认会释放额度并报告 `timeout`。超时和停止均不触发重放。状态和能力变化在调用内完成派发，因此等待消息 ACK 不会推迟这两类通知。
+总线按调用顺序同步派发，等待 ACK 的事件占用额度。满额时不创建额外等待队列。OneBot 会话沿用串行入站和 WebSocket 层的 64 条上限，API 1.0 宿主收到原始 `inbound` 载荷。任一合法对应版本 ACK 结果都释放等待，未知或迟到的 ACK 也返回空成功响应。30 秒未确认会释放额度并报告 `timeout`。超时和停止均不触发重放。状态和能力变化在调用内完成派发，因此等待消息 ACK 不会推迟这两类通知。
 
 派发器收到同步 ACK 后再抛出异常时，总线仍报告 `dispatch-failed` 诊断，并以已确认状态结算，保留宿主已收到的附件句柄。未收到 ACK 的派发异常仍按交付失败处理。
 
@@ -58,7 +65,7 @@ npm pack --dry-run
 
 `npm test` 可在仅安装 Node 和 npm 的环境运行。需要 Git 的契约集成用例可单独运行 `npm run test:contract-parity`，也会随 `npm run verify` 在本地和 CI 中运行。
 
-CI 还会从 `docs/contract-provenance.json` 记录的 Cyrene 提交检出共享契约，核对 9 个文件并将同一组输入交给两端校验器。本地已有该提交的独立检出时，可运行 `node scripts/check-contract-parity.mjs <Cyrene检出目录>/src/shared/qq-module`。
+CI 还会从 `docs/contract-provenance.json` 记录的 Cyrene 配套提交检出共享契约，核对全部 TypeScript 文件并将同一组输入交给两端校验器。本地已有该提交的独立检出时，可运行 `node scripts/check-contract-parity.mjs <Cyrene检出目录>/src/shared/qq-module`。
 
 ## 边界与兼容
 
@@ -69,7 +76,7 @@ CI 还会从 `docs/contract-provenance.json` 记录的 Cyrene 提交检出共享
 - **所有连接（包括本机回环）都必须配置非空、非全空白 Access Token。** 缺失或全空白凭据在初始化阶段返回 `invalid-request`，随后 `start` 返回 `not-initialized`；不会监听、接受本机冒充连接或启用媒体。已有非空 token 保持原先去除两端空白后的匹配语义，并保留原始长度及 CR/LF/NUL 检查；模块不生成、改写或输出凭据。
 - 旧安装/迁移若没有 token，需先由用户在宿主与 NapCat/OneBot 后端配置相同的非空 token，再重新初始化/迁移；宿主应在停止旧驱动前明确提示并阻止切换，不能静默生成新 token、覆盖旧 token 或只因账号 ID 一致而放行。此模块不修改旧配置；旧宿主可能只显示通用初始化失败。
 - 同机回环连接需通过 Bearer token 认证；token 不提供加密。跨机器或跨网络命名空间的后端须由部署者配置**经过身份认证的加密隧道**，以模块回环监听端口为终点；不要用明文端口转发把监听重新暴露到网络。模块不创建或验证隧道，也未实现 WSS/证书配置，不能宣称支持直接安全远程监听。
-- API 1.0 是候选，不是包信任或宿主版本兼容承诺。`src/contract/runtime.ts` 与配套宿主候选逐字一致；修改必须同步验证双方，不可私自增加另一套 envelope。
+- API 1.0/1.1 均为候选，不是包信任或宿主版本兼容承诺。`src/contract/runtime.ts` 与配套宿主候选逐字一致；修改必须同步验证双方，不可私自增加另一套 envelope。
 - ACK 只用于释放传输压力，不代表 agent 完成。未 ACK 最多等待 30 秒后丢弃等待状态，不重放事件。队列满时拒绝/丢弃新工作；去重只在内存保留 10 分钟、最多 4096 个事件，没有恰好一次投递保证。
 - 每个进程实例最多记住 10000 个控制/开始上传请求 ID（分片读写/释放只跟踪进行中的请求，另外以句柄、epoch和严格offset阻止重放），每个 session 最多接受 10000 个发送 operationId。进程请求预算耗尽会返回 busy、关闭监听并退出 IPC 子进程，让宿主明确显示故障并决定创建新实例，不会永久保持 running 却静默失活；不自动重放、不驱逐旧记录后偷偷允许重放。实例内重启监听不会清除发送去重记录。这是开发版运行预算限制，不是无人值守稳定性承诺。
 - 正式宿主不得因为提供了本仓代码就绕过安装来源/完整性验证，也不得默认捆绑或自动下载安装。独立 Node 进程是故障隔离，**不是 OS 权限沙箱**。

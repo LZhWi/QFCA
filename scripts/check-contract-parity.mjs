@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { registerHooks } from 'node:module';
 import { readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -55,4 +56,47 @@ for (const [method, input, expected] of [
   const results = validators.map(api => method === 'validateSendResult' ? api[method](input, send) : api[method](input));
   assert.deepEqual(results, [expected, expected], method);
 }
-console.log(`API 1.0 contract files and validation outcomes match Cyrene ${hostCommit}`);
+// Node 24's type stripping supports the shared TS source; resolve its extensionless
+// imports only within the two independent contract directories (not the repository/loader).
+const scopes = [host, moduleDir].map(dir => new URL('.', pathToFileURL(join(dir, 'runtime.ts'))).href);
+const hook = registerHooks({ resolve(specifier, context, next) {
+  if (context.parentURL && scopes.includes(new URL('.', context.parentURL).href) && /^\.\/[a-z-]+$/.test(specifier)) {
+    return next(specifier + '.ts', context);
+  }
+  return next(specifier, context);
+} });
+let runtimes;
+try { runtimes = await Promise.all([host, moduleDir].map(dir => import(pathToFileURL(join(dir, 'runtime.ts')).href))); }
+finally { hook.deregister(); }
+const binding = { driverId: 'onebot', accountId: '1' };
+const invoke = { ...binding, capabilityId: 'messaging', capabilityVersion: 1, operation: 'send', input: send };
+const req = (method, payload, minor = 1) => ({ kind: 'request', apiVersion: { major: 1, minor }, instanceId: 'instance',
+  runtimeEpoch: 1, requestId: 'request', method, payload });
+const hello = { moduleId: 'qfca', moduleVersion: '0.1.0', apiSupport: { major: 1, minMinor: 0, maxMinor: 1 } };
+const explicit = { hostApiSupport: hello.apiSupport };
+const event = { kind: 'event', apiVersion: { major: 1, minor: 1 }, instanceId: 'instance', runtimeEpoch: 1, event: 'driver-event',
+  payload: { ...binding, event: 'message.received', eventId: message.eventId, deliveryId: 'delivery', timestamp: message.timestampMs,
+    connectionEpoch: message.connectionEpoch, payload: message } };
+for (const [method, args, expected] of [
+  ['validateEnvelope', [req('hello', {}, 0)], true],
+  ['validateEnvelope', [req('hello', explicit, 0)], true],
+  ['validateEnvelope', [req('hello', explicit)], false],
+  ['validateResponsePayload', ['hello', hello, {}], true],
+  ['validateResponsePayload', ['hello', hello, explicit], false],
+  ['validateResponsePayload', ['hello', { ...hello, negotiatedVersion: { major: 1, minor: 1 } }, explicit], true],
+  ['validateEnvelope', [req('invoke', invoke)], true],
+  ['validateEnvelope', [req('invoke', invoke, 0)], false],
+  ['validateEnvelope', [req('invoke', { ...invoke, operation: 'arbitrary' })], false],
+  ['validateEnvelope', [req('invoke', { ...invoke, accountId: 'other' })], false],
+  ['validateEnvelope', [req('invoke', { ...invoke, input: { ...send, parts: outOfRange } })], false],
+  ['validateResponsePayload', ['invoke', { ok: true, value: sent }, invoke, 1], true],
+  ['validateResponsePayload', ['getDriverStatus', { ...binding, available: true, connectionEpoch: 1 }, binding, 1], true],
+  ['validateResponsePayload', ['getDriverStatus', { ...binding, accountId: 'other', available: false }, binding, 1], false],
+  ['validateEnvelope', [event], true],
+  ['validateEnvelope', [{ ...event, payload: { ...event.payload, eventId: 'other' } }], false],
+  ['validateEnvelope', [req('ackDelivery', { deliveryId: 'delivery', outcome: 'accepted' })], true],
+  ['validateEnvelope', [req('ackDelivery', { eventId: 'event', outcome: 'accepted' })], false],
+]) {
+  assert.deepEqual(runtimes.map(api => api[method](...args)), [expected, expected], method);
+}
+console.log(`API 1.0/1.1 contract files and validation outcomes match Cyrene ${hostCommit}`);

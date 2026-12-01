@@ -23,6 +23,13 @@ export class DriverManager {
 
   getDriver(id: string): Driver | undefined { return this.entries.get(id)?.driver; }
 
+  getStatus(id: string): DriverStatus | null {
+    const entry = this.entries.get(id);
+    if (!entry) return null;
+    const status = entry.driver.getStatus();
+    return isDriverStatus(status) ? { ...status, available: status.available && this.acceptsOperations(entry) } : null;
+  }
+
   private entry(id: string): Entry {
     const entry = this.entries.get(id);
     if (!entry) throw new Error(`Unknown driver: ${id}`);

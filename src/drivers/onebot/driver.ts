@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { validateRequestPayload, validateResponsePayload, type QqBackendStatus, type QqRequestPayloads, type QqCapabilitySnapshot, type QqInboundMessageV1 } from "../../contract";
+import { validateRequestPayload, validateResponsePayload, type QqBackendStatus, type QqRequestPayloads, type QqCapabilitySnapshot, type QqInboundMessageV1, type QqDriverNotice } from "../../contract";
 import type { DriverEvents, QfcaEvent } from "../../core/event/bus";
 import { UnsupportedDriverOperationError, type Driver, type DriverOperation, type DriverStatus } from "../../core/driver/types";
 import type { CapabilityDescriptor } from "../../core/capability/types";
@@ -11,8 +11,9 @@ export type OneBotEvent = QfcaEvent<{
   "message.received": QqInboundMessageV1;
   "account.status.changed": QqBackendStatus;
   "driver.capabilities.changed": QqCapabilitySnapshot;
+  "driver.notice": QqDriverNotice;
 }>;
-type DriverOptions = Omit<QqDriverSessionOptions, "onInbound" | "onStatus" | "onCapabilities" | "onMediaCapabilities" | "onConnectionReset">;
+type DriverOptions = Omit<QqDriverSessionOptions, "onInbound" | "onStatus" | "onCapabilities" | "onMediaCapabilities" | "onConnectionReset" | "onDriverNotice">;
 
 type Session = Pick<QqOneBotSession, "start" | "stop" | "quiesce" | "send">
   & Partial<Pick<QqOneBotSession, "getStatus" | "getCapabilities" | "mediaBeginUpload" | "mediaWrite" | "mediaRead" | "mediaRelease">>;
@@ -59,7 +60,9 @@ export class OneBotDriver implements Driver {
       void events.publish({ ...source, eventId: randomUUID(), event: "driver.capabilities.changed", timestamp: Date.now(),
         connectionEpoch: epoch, payload: capabilities }, "best-effort");
     };
-    this.session = factory({ ...options, onConnectionReset: () => { events.setEpoch(undefined); }, onInbound: async (message) => {
+    this.session = factory({ ...options, onDriverNotice: (notice, connectionEpoch) => {
+      void events.publish({ ...source, eventId: randomUUID(), event: "driver.notice", timestamp: Date.now(), connectionEpoch, payload: notice }, "best-effort").catch(() => undefined);
+    }, onConnectionReset: () => { events.setEpoch(undefined); }, onInbound: async (message) => {
       const result = await events.publish({ ...source, accountId: message.selfId, eventId: message.eventId,
         event: "message.received", timestamp: message.timestampMs, connectionEpoch: message.connectionEpoch, payload: message }, "reliable");
       // Only an event actually handed to the host transfers ownership of inbound media.

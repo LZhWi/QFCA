@@ -21,19 +21,21 @@ jobs:
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm run verify
       - run: npm pack --dry-run
-      - name: Read the pinned host commit
+      - name: Read the pinned companion host commit
         id: baseline
         shell: bash
         run: |
           node -e "
-            const { baseCommit } = require('./docs/contract-provenance.json');
+            const { baseCommit, repository } = require('./docs/contract-provenance.json');
             require('node:assert/strict').match(baseCommit, /^[0-9a-f]{40}$/);
+            require('node:assert/strict').ok(['Playa-Cyrene/Cyrene-Agent', 'LZhWi/Cyrene-Agent'].includes(repository));
             console.log('commit=' + baseCommit);
+            console.log('repository=' + repository);
           " >> "$GITHUB_OUTPUT"
-      - name: Check out the API 1.0 host baseline
+      - name: Check out the exact API 1.1 companion
         uses: actions/checkout@v4
         with:
-          repository: Playa-Cyrene/Cyrene-Agent
+          repository: ${{ steps.baseline.outputs.repository }}
           ref: ${{ steps.baseline.outputs.commit }}
           path: .cyrene-reference
           sparse-checkout: src/shared/qq-module
