@@ -61,7 +61,9 @@ export class OneBotDriver implements Driver {
         connectionEpoch: epoch, payload: capabilities }, "control");
     };
     this.session = factory({ ...options, onDriverNotice: (notice, connectionEpoch) => {
-      void events.publish({ ...source, eventId: randomUUID(), event: "driver.notice", timestamp: Date.now(), connectionEpoch, payload: notice }, "best-effort").catch(() => undefined);
+      try {
+        void events.publish({ ...source, eventId: randomUUID(), event: "driver.notice", timestamp: Date.now(), connectionEpoch, payload: notice }, "best-effort").catch(() => undefined);
+      } catch { /* The bus reports dispatch-failed; an optional notice must not interrupt the session. */ }
     }, onConnectionReset: () => { events.setEpoch(undefined); }, onInbound: async (message) => {
       const result = await events.publish({ ...source, accountId: message.selfId, eventId: message.eventId,
         event: "message.received", timestamp: message.timestampMs, connectionEpoch: message.connectionEpoch, payload: message }, "reliable");
