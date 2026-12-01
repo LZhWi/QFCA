@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { QqProtocolEndpoint } from "./endpoint";
-import { TEXT_CAPABILITIES, type QqSessionOptions } from "./session";
+import { TEXT_CAPABILITIES, type QqDriverSessionOptions } from "./session";
 import { eventDiagnostics } from "../index";
 import type { QqBackendStatus, QqEnvelope, QqInboundMessageV1, QqMethod, QqRequestPayloads } from "../contract";
 
@@ -23,7 +23,7 @@ describe("QqProtocolEndpoint", () => {
       eventDiagnostics.subscribe(observer);
     }
     const output: QqEnvelope[] = [];
-    let session!: QqSessionOptions;
+    let session!: QqDriverSessionOptions;
     const endpoint = new QqProtocolEndpoint(value => output.push(value), options => {
       session = options;
       return { start: async () => ({ phase: "running", selfId: "10001", connectionEpoch: 1 }),
@@ -39,6 +39,7 @@ describe("QqProtocolEndpoint", () => {
       await endpoint.receive(request("initialize", initialize));
       await endpoint.receive(request("start", {}));
       session.onDiagnostic!("overloaded");
+      session.onEventDiagnostic!("duplicate");
       for (const outcome of ["accepted", "busy", "rejected-policy", "unsupported", "duplicate", "stale-instance"] as const) {
         const payload = message(outcome);
         let settled = false;
@@ -64,7 +65,7 @@ describe("QqProtocolEndpoint", () => {
       session.onStatus!({ phase: "running", selfId: "10001", connectionEpoch: 2 });
       await expect(session.onInbound(message("late"))).rejects.toThrow("stale");
       const before = output.length;
-      session.onCapabilities!(TEXT_CAPABILITIES, 1);
+      session.onMediaCapabilities!(TEXT_CAPABILITIES, 1);
       session.onStatus!({ phase: "running", selfId: "10001", connectionEpoch: 1 });
       expect(output).toHaveLength(before);
       const current = session.onInbound(message("current", 2));

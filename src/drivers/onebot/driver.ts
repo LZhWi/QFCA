@@ -3,7 +3,7 @@ import { validateRequestPayload, validateResponsePayload, type QqBackendStatus, 
 import type { DriverEvents, QfcaEvent } from "../../core/event/bus";
 import { UnsupportedDriverOperationError, type Driver, type DriverOperation, type DriverStatus } from "../../core/driver/types";
 import type { CapabilityDescriptor } from "../../core/capability/types";
-import { QqOneBotSession, TEXT_CAPABILITIES, type QqSessionOptions } from "../../runtime/session";
+import { QqOneBotSession, TEXT_CAPABILITIES, type QqDriverSessionOptions } from "../../runtime/session";
 
 export const ONEBOT_DRIVER_ID = "onebot";
 
@@ -12,11 +12,11 @@ export type OneBotEvent = QfcaEvent<{
   "account.status.changed": QqBackendStatus;
   "driver.capabilities.changed": QqCapabilitySnapshot;
 }>;
-type DriverOptions = Omit<QqSessionOptions, "onInbound" | "onStatus" | "onCapabilities" | "onConnectionReset">;
+type DriverOptions = Omit<QqDriverSessionOptions, "onInbound" | "onStatus" | "onCapabilities" | "onMediaCapabilities" | "onConnectionReset">;
 
 type Session = Pick<QqOneBotSession, "start" | "stop" | "quiesce" | "send">
   & Partial<Pick<QqOneBotSession, "getStatus" | "getCapabilities" | "mediaBeginUpload" | "mediaWrite" | "mediaRead" | "mediaRelease">>;
-export type SessionFactory = (options: QqSessionOptions) => Session;
+export type SessionFactory = (options: QqDriverSessionOptions) => Session;
 
 const MEDIA_METHODS = ["mediaBeginUpload", "mediaWrite", "mediaRead", "mediaRelease"] as const;
 type OneBotMethod = "send" | typeof MEDIA_METHODS[number];
@@ -54,6 +54,11 @@ export class OneBotDriver implements Driver {
     this.messagingAuthorized = options.config.allowedPrivateUserIds.length > 0 || options.config.allowedGroupIds.length > 0;
     this.mediaAuthorized = this.messagingAuthorized && options.mediaTransfer === "chunked-v1";
     const source = { driverId: this.id, accountId: options.config.expectedSelfId };
+    const publishCapabilities = (capabilities: QqCapabilitySnapshot, epoch?: number) => {
+      if (events.acceptsEpoch(epoch)) this.capabilities = structuredClone(capabilities);
+      void events.publish({ ...source, eventId: randomUUID(), event: "driver.capabilities.changed", timestamp: Date.now(),
+        connectionEpoch: epoch, payload: capabilities }, "best-effort");
+    };
     this.session = factory({ ...options, onConnectionReset: () => { events.setEpoch(undefined); }, onInbound: async (message) => {
       const result = await events.publish({ ...source, accountId: message.selfId, eventId: message.eventId,
         event: "message.received", timestamp: message.timestampMs, connectionEpoch: message.connectionEpoch, payload: message }, "reliable");
@@ -67,11 +72,7 @@ export class OneBotDriver implements Driver {
       }
       void events.publish({ ...source, eventId: randomUUID(), event: "account.status.changed", timestamp: Date.now(),
         connectionEpoch: epoch, payload: status }, "best-effort");
-    }, onCapabilities: (capabilities, epoch) => {
-      if (events.acceptsEpoch(epoch)) this.capabilities = structuredClone(capabilities);
-      void events.publish({ ...source, eventId: randomUUID(), event: "driver.capabilities.changed", timestamp: Date.now(),
-        connectionEpoch: epoch, payload: capabilities }, "best-effort");
-    } });
+    }, onCapabilities: capabilities => publishCapabilities(capabilities), onMediaCapabilities: publishCapabilities });
   }
 
   async start(): Promise<DriverStatus<QqBackendStatus> | null> {

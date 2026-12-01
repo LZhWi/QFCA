@@ -76,6 +76,7 @@ export class QqProtocolEndpoint {
                 config: request.payload.config, accessToken: request.payload.credentials.accessToken,
                 runtimeEpoch: request.runtimeEpoch, mediaTransfer: request.payload.mediaTransfer,
                 onDiagnostic: reason => eventDiagnostics.publish({ driverId: ONEBOT_DRIVER_ID, reason }),
+                onEventDiagnostic: reason => eventDiagnostics.publish({ driverId: ONEBOT_DRIVER_ID, reason }),
               }, events, this.factory));
             } catch {
               events.close(); this.oneBotEvents = undefined;

@@ -24,16 +24,23 @@ export interface QqSessionOptions {
   runtimeEpoch: number;
   mediaTransfer?: "chunked-v1";
   onInbound: (message: QqInboundMessageV1) => void | Promise<void>;
-  onCapabilities?: (capabilities: QqCapabilitySnapshot, connectionEpoch?: number) => void;
-  /** Invoked synchronously before old connection work is discarded. */
-  onConnectionReset?: () => void;
+  onCapabilities?: (capabilities: QqCapabilitySnapshot) => void;
   onStatus?: (status: QqBackendStatus) => void;
-  onDiagnostic?: (code: "transport" | "handshake" | "event" | "overloaded" | "stale" | "duplicate") => void;
+  onDiagnostic?: (code: "transport" | "handshake" | "event" | "overloaded") => void;
   /** Test controls, not exposed through IPC. */
   actionTimeoutMs?: number;
   sendDelayMs?: number;
   sendBudgetMs?: number;
   normalizationBudgetMs?: number;
+}
+
+/** Internal driver wiring. Public session callbacks retain their IPC 1.0 library signatures. */
+export interface QqDriverSessionOptions extends QqSessionOptions {
+  /** Replaces the legacy capability callback for media probe results when the bus is connected. */
+  onMediaCapabilities?: (capabilities: QqCapabilitySnapshot, connectionEpoch: number) => void;
+  onEventDiagnostic?: (code: "stale" | "duplicate") => void;
+  /** Invoked synchronously before old connection work is discarded. */
+  onConnectionReset?: () => void;
 }
 
 /** No settings files, Electron, plugin SDK, sessions, workspace, LLM or storage access. */
@@ -57,7 +64,7 @@ export class QqOneBotSession {
   private capabilities = structuredClone(TEXT_CAPABILITIES);
   private mediaProbe: Promise<void> | null = null;
 
-  constructor(private readonly options: QqSessionOptions) {
+  constructor(private readonly options: QqDriverSessionOptions) {
     if (!validateRuntimeConfig(options.config) || !Number.isSafeInteger(options.runtimeEpoch) || options.runtimeEpoch < 0) {
       throw new Error("Invalid QQ module initialization");
     }
@@ -92,7 +99,8 @@ export class QqOneBotSession {
         // must not overwrite capabilities after stop or a newer connection.
         if (this.options.mediaTransfer === "chunked-v1") this.mediaProbe = probeMedia(client, TEXT_CAPABILITIES, check).then((capabilities) => {
           check(); this.capabilities = capabilities;
-          this.options.onCapabilities?.(structuredClone(capabilities), epoch);
+          if (this.options.onMediaCapabilities) this.options.onMediaCapabilities(structuredClone(capabilities), epoch);
+          else this.options.onCapabilities?.(structuredClone(capabilities));
         }).catch(() => undefined);
         this.setStatus({ phase: "running", selfId, connectionEpoch: epoch });
       },
@@ -124,9 +132,9 @@ export class QqOneBotSession {
     return next;
   }
   quiesce(): void { this.accepting = false; }
-  private reportDiagnostic(code: Parameters<NonNullable<QqSessionOptions["onDiagnostic"]>>[0]): void {
+  private reportDiagnostic(code: Parameters<NonNullable<QqSessionOptions["onDiagnostic"]>>[0] | Parameters<NonNullable<QqDriverSessionOptions["onEventDiagnostic"]>>[0]): void {
     try {
-      const result = this.options.onDiagnostic?.(code);
+      const result = code === "stale" || code === "duplicate" ? this.options.onEventDiagnostic?.(code) : this.options.onDiagnostic?.(code);
       // TypeScript permits async functions in void callbacks; observe their rejections too.
       if (result !== undefined) void Promise.resolve(result).catch(() => undefined);
     } catch { /* Diagnostics must not interrupt session cleanup or delivery. */ }

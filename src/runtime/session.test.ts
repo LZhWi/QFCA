@@ -2,9 +2,10 @@ import { createServer } from "node:net";
 import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
-import { QqOneBotSession, TEXT_CAPABILITIES, type QqSessionOptions } from "./session";
+import { QqOneBotSession, TEXT_CAPABILITIES, type QqSessionOptions, type QqDriverSessionOptions } from "./session";
 import { QqProtocolEndpoint } from "./endpoint";
-import { validateInboundMessage, type QqRuntimeConfig, type QqInboundMessageV1, type QqSendRequestV1, type QqMedia, type QqEnvelope, type QqMethod, type QqRequestPayloads } from "../contract";
+import { eventDiagnostics } from "../core/event/bus";
+import { validateInboundMessage, type QqRuntimeConfig, type QqInboundMessageV1, type QqSendRequestV1, type QqMedia, type QqEnvelope, type QqMethod, type QqRequestPayloads, type QqCapabilitySnapshot } from "../contract";
 
 async function freePort(): Promise<number> {
   const server = createServer();
@@ -16,7 +17,7 @@ async function freePort(): Promise<number> {
 type Action = { action: string; echo: string; params: Record<string, unknown> };
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
-async function fixture(response?: (action: Action, socket: WebSocket) => boolean, selfId = "10001", onInbound?: (message: QqInboundMessageV1) => Promise<void>, controls: Pick<QqSessionOptions, "sendBudgetMs" | "sendDelayMs" | "actionTimeoutMs" | "mediaTransfer" | "normalizationBudgetMs" | "onDiagnostic" | "onConnectionReset"> = {}) {
+async function fixture(response?: (action: Action, socket: WebSocket) => boolean, selfId = "10001", onInbound?: (message: QqInboundMessageV1) => Promise<void>, controls: Pick<QqDriverSessionOptions, "sendBudgetMs" | "sendDelayMs" | "actionTimeoutMs" | "mediaTransfer" | "normalizationBudgetMs" | "onDiagnostic" | "onEventDiagnostic" | "onConnectionReset" | "onCapabilities"> = {}) {
   const inbound: QqInboundMessageV1[] = [];
   const config: QqRuntimeConfig = { configRevision: 3, listen: { host: "127.0.0.1", port: await freePort() },
     expectedSelfId: "10001", allowedPrivateUserIds: ["10002"], allowedGroupIds: ["20001"], groupRequireMention: true };
@@ -86,7 +87,7 @@ describe("QqOneBotSession", () => {
   });
   it("continues delivery when duplicate-message diagnostics reject asynchronously", async () => {
     const report = vi.fn();
-    const f = await fixture(undefined, "10001", undefined, { onDiagnostic: async code => {
+    const f = await fixture(undefined, "10001", undefined, { onEventDiagnostic: async code => {
       report(code);
       if (code === "duplicate") throw new Error("diagnostic failed");
     } });
@@ -199,7 +200,7 @@ describe("QqOneBotSession", () => {
     };
     const f = await fixture(undefined, "10001", async message => {
       if (message.backendMessageId === "5001") await pending;
-    }, { onDiagnostic });
+    }, { onDiagnostic, onEventDiagnostic: onDiagnostic });
     try {
       let socket = f.socket;
       for (const epoch of [1, 2]) {
@@ -245,7 +246,7 @@ describe("QqOneBotSession", () => {
     };
     const f = await fixture(undefined, "10001", async message => {
       if (message.backendMessageId === "5001") await pending;
-    }, { onDiagnostic, onConnectionReset: reset });
+    }, { onDiagnostic, onEventDiagnostic: onDiagnostic, onConnectionReset: reset });
     try {
       failReset = true;
       for (let i = 0; i < 65; i++) f.socket.send(JSON.stringify(f.message({ message_id: 5001 + i })));
@@ -325,6 +326,25 @@ function uploadPart(f: Awaited<ReturnType<typeof mediaFixture>>, request: QqSend
 }
 
 describe('NapCat media session', () => {
+  it("keeps legacy public diagnostic codes and single-argument capability callbacks", async () => {
+    const snapshots: QqCapabilitySnapshot[] = [];
+    const legacyCodes: ("transport" | "handshake" | "event" | "overloaded")[] = [];
+    const onDiagnostic = (code: typeof legacyCodes[number]) => { legacyCodes.push(code); };
+    const options: Pick<QqSessionOptions, "onDiagnostic" | "onCapabilities"> = {
+      onDiagnostic, onCapabilities: snapshots.push.bind(snapshots),
+    };
+    const f = await fixture(napcatFake(), "10001", undefined, { ...options, mediaTransfer: "chunked-v1" });
+    await vi.waitFor(() => expect(f.session.getCapabilities().backend.napcatStream).toBe(true));
+    expect(snapshots).toHaveLength(2);
+    expect(snapshots).toEqual([TEXT_CAPABILITIES, f.session.getCapabilities()]);
+    f.socket.send(JSON.stringify(f.message()));
+    f.socket.send(JSON.stringify(f.message()));
+    f.socket.send(JSON.stringify(f.message({ message_id: 5002 })));
+    await vi.waitFor(() => expect(f.inbound.map(message => message.backendMessageId)).toEqual(["5001", "5002"]));
+    expect(legacyCodes).toEqual([]);
+    await f.session.stop();
+    expect(snapshots).toEqual([TEXT_CAPABILITIES, expect.objectContaining({ backend: { napcatStream: true } }), TEXT_CAPABILITIES]);
+  });
   it.each(["image", "audio", "file", "video"] as const)("delivers %s caption as bounded text after the attachment and acknowledges both", async (kind) => {
     const f = await mediaFixture(); const request = f.request();
     request.parts = [uploadPart(f, request, { kind, caption: "媒体说明 🌸" })];
@@ -719,6 +739,7 @@ it("preserves ACKed attachment ownership when the endpoint output subsequently t
   const output: QqEnvelope[] = [];
   const inbound: QqInboundMessageV1[] = [];
   const acks: Promise<boolean>[] = [];
+  const diagnostics = vi.fn();
   const request = <K extends QqMethod>(method: K, payload: QqRequestPayloads[K], id: string = method) => ({
     kind: "request", apiVersion: { major: 1, minor: 0 }, instanceId: "media-test", runtimeEpoch: 1,
     requestId: id, method, payload,
@@ -734,6 +755,7 @@ it("preserves ACKed attachment ownership when the endpoint output subsequently t
     if (message.backendMessageId !== "5003") throw new Error("output failed");
   });
   let socket: WebSocket | undefined;
+  eventDiagnostics.subscribe(diagnostics);
   try {
     await endpoint.receive(request("hello", {}));
     await endpoint.receive(request("initialize", {
@@ -752,11 +774,12 @@ it("preserves ACKed attachment ownership when the endpoint output subsequently t
     });
     await new Promise<void>((resolve, reject) => { peer.once("open", resolve); peer.once("error", reject); });
     await vi.waitFor(() => expect(output.some(value => value.kind === "event" && value.event === "capability-changed" && value.payload.backend.napcatStream)).toBe(true));
-    for (const messageId of [5001, 5002, 5003]) {
+    for (const messageId of [5001, 5001, 5002, 5003]) {
       peer.send(JSON.stringify({ post_type: "message", self_id: 10001, user_id: 10002, message_type: "private", message_id: messageId,
         message: messageId === 5003 ? "barrier" : [{ type: "image", data: { file: "fixture" } }] }));
     }
     await vi.waitFor(() => expect(inbound.map(message => message.backendMessageId)).toEqual(["5001", "5002", "5003"]));
+    expect(diagnostics).toHaveBeenCalledWith({ driverId: "onebot", reason: "duplicate" }, "qfca.events");
     expect(await Promise.all(acks)).toEqual([true, true]);
     expect(output).toContainEqual(expect.objectContaining({ kind: "response", responseTo: "ack_5001", ok: true }));
     for (const message of inbound.slice(0, 2)) {
@@ -767,7 +790,7 @@ it("preserves ACKed attachment ownership when the endpoint output subsequently t
     expect(output).toContainEqual(expect.objectContaining({ kind: "response", responseTo: "read_5001", ok: true,
       payload: { data: Buffer.from("download bytes").toString("base64"), eof: true } }));
     expect(output).toContainEqual(expect.objectContaining({ kind: "response", responseTo: "read_5002", ok: false, error: { code: "internal" } }));
-  } finally { socket?.terminate(); await endpoint.close(); }
+  } finally { eventDiagnostics.unsubscribe(diagnostics); socket?.terminate(); await endpoint.close(); }
 });
 it('quiesce during second download releases earlier and partial handles', async () => {
  let quiesce: (()=>void)|undefined;
