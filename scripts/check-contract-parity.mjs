@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
@@ -9,6 +10,8 @@ const host = realpathSync(process.argv[2]);
 const moduleDir = realpathSync(fileURLToPath(new URL('../src/contract/', import.meta.url)));
 assert.notEqual(host, moduleDir, 'Supply the independent Cyrene checkout');
 const baseline = JSON.parse(readFileSync(new URL('../docs/contract-provenance.json', import.meta.url), 'utf8'));
+const hostCommit = execFileSync('git', ['rev-parse', '--verify', 'HEAD^{commit}'], { cwd: host, encoding: 'utf8' }).trim();
+assert.equal(hostCommit, baseline.baseCommit, 'Cyrene checkout HEAD differs from baseCommit');
 for (const [name, expected] of Object.entries(baseline.sha256)) {
   for (const directory of [host, moduleDir]) {
     const source = readFileSync(join(directory, name), 'utf8').replaceAll('\r\n', '\n');
@@ -43,4 +46,4 @@ for (const [method, input, expected] of [
   const results = validators.map(api => method === 'validateSendResult' ? api[method](input, send) : api[method](input));
   assert.deepEqual(results, [expected, expected], method);
 }
-console.log(`API 1.0 contract files and validation outcomes match Cyrene ${baseline.baseCommit}`);
+console.log(`API 1.0 contract files and validation outcomes match Cyrene ${hostCommit}`);
