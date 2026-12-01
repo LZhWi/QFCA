@@ -56,6 +56,8 @@ npm pack --dry-run
 
 开发库入口为 `dist/index.js`，私有进程入口为 `dist/runtime/entry.js`。直接运行 entry 而没有父进程 IPC 会拒绝启动；导入库不会监听端口。宿主通过私有 IPC 提供确认过的账号、配置快照和 token，不能通过 CLI 参数传 token。
 
+CI 还会从 `docs/contract-provenance.json` 记录的 Cyrene 提交检出共享契约，核对 9 个文件并将同一组输入交给两端校验器。本地已有该提交的独立检出时，可运行 `node scripts/check-contract-parity.mjs <Cyrene检出目录>/src/shared/qq-module`。
+
 ## 边界与兼容
 
 - 历史、会话、记忆、绑定、权限、agent 执行和持久 journal 仍由宿主管理。模块没有这些 API，不读取 `channels-settings.json` 或 Electron userData。宿主必须再次检查白名单、账号和 epoch，且由宿主固定 `qq` 身份。

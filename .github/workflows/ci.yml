@@ -21,3 +21,12 @@ jobs:
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm run verify
       - run: npm pack --dry-run
+      - name: Check out the API 1.0 host baseline
+        uses: actions/checkout@v4
+        with:
+          repository: Playa-Cyrene/Cyrene-Agent
+          ref: e47a3d11096a7ae6e234332cdf77f112ecb6d1e7
+          path: .cyrene-reference
+          sparse-checkout: src/shared/qq-module
+          persist-credentials: false
+      - run: node scripts/check-contract-parity.mjs .cyrene-reference/src/shared/qq-module
