@@ -6,6 +6,7 @@ export interface OperationRequest {
   operation: string;
   input: unknown;
   driverId?: string;
+  capabilityVersion?: number;
 }
 
 export type OperationResult = { ok: true; value: unknown } | {
@@ -20,8 +21,8 @@ export class OperationRouter {
     // Read each request field once; resolution, validation and dispatch must agree.
     let snapshot: OperationRequest;
     try {
-      const { capabilityId, operation, input, driverId } = request;
-      snapshot = { capabilityId, operation, input, driverId };
+      const { capabilityId, operation, input, driverId, capabilityVersion } = request;
+      snapshot = { capabilityId, operation, input, driverId, capabilityVersion };
     } catch {
       return { ok: false, error: { code: "invalid-input" } };
     }
@@ -35,6 +36,7 @@ export class OperationRouter {
     if (!candidates.length) return { ok: false, error: { code: "unsupported" } };
     if (candidates.length > 1) return { ok: false, error: { code: "conflict" } };
     const capability = candidates[0];
+    if (snapshot.capabilityVersion !== undefined && capability.version !== snapshot.capabilityVersion) return { ok: false, error: { code: "unsupported" } };
     if (capability.snapshotError) return { ok: false, error: { code: "driver-error" } };
     if (!capability.authorized) return { ok: false, error: { code: "unauthorized" } };
     if (!capability.available) return { ok: false, error: { code: "unavailable" } };

@@ -36,6 +36,8 @@ export interface QqSessionOptions {
 
 /** Internal driver wiring. Public session callbacks retain their IPC 1.0 library signatures. */
 export interface QqDriverSessionOptions extends QqSessionOptions {
+  /** Optional typed non-chat notification from a trusted driver/session. */
+  onDriverNotice?: (notice: import("../contract").QqDriverNotice, connectionEpoch: number) => void;
   /** Replaces the legacy capability callback for media probe results when the bus is connected. */
   onMediaCapabilities?: (capabilities: QqCapabilitySnapshot, connectionEpoch: number) => void;
   onEventDiagnostic?: (code: "stale" | "duplicate") => void;
@@ -82,10 +84,13 @@ export class QqOneBotSession {
       ...this.config.listen, accessToken: options.accessToken, expectedSelfId: this.config.expectedSelfId,
       actionTimeoutMs: options.actionTimeoutMs,
       onClientConnected: async (client, selfId) => {
+        // Replacing the socket invalidates the previously verified account immediately.
+        this.client = null;
         this.invalidateConnection();
         this.mediaProbe = null;
         this.spool.revoke();
         this.capabilities = structuredClone(TEXT_CAPABILITIES);
+        if (this.status.phase === "running") this.setStatus({ phase: "waiting-backend" });
         this.options.onCapabilities?.(this.capabilities);
         const generation = this.generation;
         const login = await client.call<{ user_id?: unknown }>("get_login_info");
@@ -104,7 +109,7 @@ export class QqOneBotSession {
         }).catch(() => undefined);
         this.setStatus({ phase: "running", selfId, connectionEpoch: epoch });
       },
-      onClientDisconnected: () => { this.invalidateConnection(); this.spool.revoke(); this.capabilities = structuredClone(TEXT_CAPABILITIES); this.options.onCapabilities?.(structuredClone(this.capabilities)); this.client = null; this.setStatus({ phase: "waiting-backend" }); },
+      onClientDisconnected: () => { this.client = null; this.invalidateConnection(); this.spool.revoke(); this.capabilities = structuredClone(TEXT_CAPABILITIES); this.options.onCapabilities?.(structuredClone(this.capabilities)); this.setStatus({ phase: "waiting-backend" }); },
       onEvent: (event, client) => this.receive(event, client),
       onError: (code) => this.reportDiagnostic(code),
     });
@@ -115,7 +120,10 @@ export class QqOneBotSession {
     this.options.onStatus?.(structuredClone(status));
   }
   getCapabilities(): QqCapabilitySnapshot { return structuredClone(this.capabilities); }
-  getStatus(): QqBackendStatus { return structuredClone(this.status); }
+  getStatus(): QqBackendStatus {
+    if (this.status.phase === "running" && (!this.client || this.server.client !== this.client)) return { phase: "waiting-backend" };
+    return structuredClone(this.status);
+  }
   get info(): OneBotListeningInfo | null { return this.server.info; }
   start(): Promise<QqBackendStatus> {
     const next = this.lifecycle.then(async () => {
@@ -215,10 +223,15 @@ export class QqOneBotSession {
         if (!this.accepting || generation !== this.generation || epoch !== this.connectionEpoch || this.server.client !== client) {
           this.reportDiagnostic("stale"); return;
         }
-        if (this.seen.size >= 4096) this.seen.delete(this.seen.keys().next().value!);
-        this.seen.set(message.eventId, Date.now() + 10 * 60_000);
+        const expires = Date.now() + 10 * 60_000;
         await this.options.onInbound(message);
         delivered = true;
+        // Receives are serial. Commit the identity only after delivery owns the
+        // event, and never reinsert an old generation's ID after stop/restart.
+        if (generation === this.generation) {
+          if (this.seen.size >= 4096) this.seen.delete(this.seen.keys().next().value!);
+          this.seen.set(message.eventId, expires);
+        }
       } finally {
         if (!delivered) for (const mediaId of downloaded) {
           try { this.spool.release(epoch, mediaId); } catch { /* already revoked by disconnect/stop */ }
@@ -271,7 +284,7 @@ export class QqOneBotSession {
       ? this.config.allowedGroupIds.includes(request.conversation.groupId)
       : this.config.allowedPrivateUserIds.includes(request.conversation.peerId);
     if (!allowed || this.operations.has(request.operationId)) return Promise.resolve(fail("rejected"));
-    if (!this.running || !this.client || this.queuedSends >= 64) return Promise.resolve(fail("backend-unavailable"));
+    if (!this.running || !this.client || this.server.client !== this.client || this.queuedSends >= 64) return Promise.resolve(fail("backend-unavailable"));
     // Bounded in-memory replay guard. Do not evict and allow an old operation
     // to re-send; stop accepting new operations when the epoch budget is used.
     if (this.operations.size >= 10000) return Promise.resolve(fail("rejected"));

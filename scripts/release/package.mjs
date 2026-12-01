@@ -12,7 +12,7 @@ export const ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 export const DOMAIN = 'Cyrene/QFCA/package-manifest/v1\0';
 export const LIMITS = Object.freeze({ manifest: 256 * 1024, count: 2048, file: 32 * 1024 * 1024, total: 64 * 1024 * 1024, transport: 92 * 1024 * 1024 });
 export const ENTRY = 'dist/runtime/entry.js';
-export const API = Object.freeze({ major: 1, minMinor: 0, maxMinor: 0 });
+export const API = Object.freeze({ major: 1, minMinor: 0, maxMinor: 1 });
 export const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const fail = code => { throw new Error(code); };
 const integer = n => Number.isSafeInteger(n) && n >= 0;
@@ -51,17 +51,27 @@ export function inventory(files) {
   return result;
 }
 export function createCandidate(plan, files) {
+  return createCandidateWithApi(plan, files, API);
+}
+// Only the two known canonical candidate ranges are readable. Never infer
+// another range or change the bytes supplied for signing/rehearsal.
+function candidateApi(value) {
+  if (!exact(value, ['major', 'minMinor', 'maxMinor']) || value.major !== 1 || value.minMinor !== 0
+    || ![0, 1].includes(value.maxMinor)) fail('invalid-candidate');
+  return { major: 1, minMinor: 0, maxMinor: value.maxMinor };
+}
+function createCandidateWithApi(plan, files, apiSupport) {
   const p = validatePlan(plan), entries = inventory(files);
   if (!files.has(ENTRY)) fail('missing-runtime-entry');
   const manifest = Buffer.from(JSON.stringify({ schemaVersion: 1, moduleId: 'qfca', version: p.version, releaseSequence: p.releaseSequence,
-    keyId: p.keyId, issuedAt: p.issuedAt, expiresAt: p.expiresAt, hostVersionRange: p.hostVersionRange, apiSupport: API, targets: p.targets, entry: ENTRY, files: entries }));
+    keyId: p.keyId, issuedAt: p.issuedAt, expiresAt: p.expiresAt, hostVersionRange: p.hostVersionRange, apiSupport, targets: p.targets, entry: ENTRY, files: entries }));
   if (manifest.length > LIMITS.manifest) fail('manifest-too-large');
   return { manifest, files: new Map(entries.map(f => [f.path, Buffer.from(files.get(f.path))])) };
 }
 /** No archive extraction. A transport object is inert and confers no publisher trust. */
 export function encodeUnsigned(candidate) {
   const manifest = JSON.parse(Buffer.from(candidate.manifest).toString('utf8'));
-  const checked = createCandidate(Object.fromEntries(['version', 'releaseSequence', 'keyId', 'issuedAt', 'expiresAt', 'hostVersionRange', 'targets'].map(k => [k, manifest[k]])), candidate.files);
+  const checked = createCandidateWithApi(Object.fromEntries(['version', 'releaseSequence', 'keyId', 'issuedAt', 'expiresAt', 'hostVersionRange', 'targets'].map(k => [k, manifest[k]])), candidate.files, candidateApi(manifest.apiSupport));
   if (!checked.manifest.equals(Buffer.from(candidate.manifest))) fail('invalid-candidate');
   const bytes = Buffer.from(JSON.stringify({ format: 'qfca-unsigned-candidate-v1', manifest: Buffer.from(candidate.manifest).toString('base64'),
     files: [...checked.files].map(([path, data]) => ({ path, data: data.toString('base64') })) }));
@@ -148,7 +158,10 @@ export function buildCandidate(plan, { root = ROOT, cache } = {}) {
     for (const [path, expected] of Object.entries(contract.sha256 ?? {})) {
       if (!validPath(path) || digest(source(`src/contract/${path}`)) !== expected) fail('contract-provenance-mismatch');
     }
-    if (Object.keys(contract.sha256 ?? {}).length !== 9) fail('contract-provenance-mismatch');
+    const declaredContract = Object.keys(contract.sha256 ?? {}).sort();
+    const actualContract = [...sourceFiles.keys()].filter(path => path.startsWith('src/contract/') && path.endsWith('.ts'))
+      .map(path => path.slice('src/contract/'.length)).sort();
+    if (!actualContract.length || JSON.stringify(declaredContract) !== JSON.stringify(actualContract)) fail('contract-provenance-mismatch');
     const sourceInventory = inventory(sourceFiles);
     files.set('package.json', Buffer.from(JSON.stringify({ name: 'qfca', version: p.version, private: true, description: 'Unsigned QFCA offline candidate; no production trust configured',
       license: 'MIT', main: 'dist/index.js', types: 'dist/index.d.ts', engines: pkg.engines, dependencies: pkg.dependencies })));
