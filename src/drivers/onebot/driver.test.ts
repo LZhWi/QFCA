@@ -3,7 +3,8 @@ import { DriverManager } from "../../core/driver/manager";
 import type { Driver } from "../../core/driver/types";
 import { OperationRouter } from "../../core/capability/router";
 import { TEXT_CAPABILITIES, type QqSessionOptions } from "../../runtime/session";
-import { legacyStatus, OneBotDriver } from "./driver";
+import { legacyStatus, OneBotDriver, type OneBotEvent } from "./driver";
+import { EventBus } from "../../core/event/bus";
 import type { QqBackendStatus, QqCapabilitySnapshot, QqRequestPayloads } from "../../contract";
 
 const config: QqSessionOptions["config"] = { configRevision: 1, listen: { host: "127.0.0.1", port: 3001 },
@@ -19,7 +20,8 @@ function fixture(options: Partial<QqSessionOptions> = {}) {
   const send = vi.fn(async () => ({ operationId: "op", outcome: "sent" as const,
     parts: [{ partIndex: 0, outcome: "sent" as const, messageId: "7001" }] }));
   const mediaWrite = vi.fn(() => ({}));
-  const driver = new OneBotDriver({ config, accessToken: "synthetic", runtimeEpoch: 1, onInbound: () => undefined, ...options }, sessionOptions => {
+  const events = new EventBus<OneBotEvent>(() => "handled").register("onebot", config.expectedSelfId);
+  const driver = new OneBotDriver({ config, accessToken: "synthetic", runtimeEpoch: 1, ...options }, events, sessionOptions => {
     statusChanged = sessionOptions.onStatus!; capabilitiesChanged = sessionOptions.onCapabilities!;
     return { start: async () => ({ phase: "waiting-backend" }), stop: async () => undefined, quiesce: () => undefined, send, mediaWrite };
   });

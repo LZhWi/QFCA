@@ -34,6 +34,15 @@ export interface QqSessionOptions {
   normalizationBudgetMs?: number;
 }
 
+/** Internal driver wiring. Public session callbacks retain their IPC 1.0 library signatures. */
+export interface QqDriverSessionOptions extends QqSessionOptions {
+  /** Replaces the legacy capability callback for media probe results when the bus is connected. */
+  onMediaCapabilities?: (capabilities: QqCapabilitySnapshot, connectionEpoch: number) => void;
+  onEventDiagnostic?: (code: "stale" | "duplicate") => void;
+  /** Invoked synchronously before old connection work is discarded. */
+  onConnectionReset?: () => void;
+}
+
 /** No settings files, Electron, plugin SDK, sessions, workspace, LLM or storage access. */
 export class QqOneBotSession {
   private readonly config: QqRuntimeConfig;
@@ -44,7 +53,8 @@ export class QqOneBotSession {
   private running = false;
   private accepting = false;
   private generation = 0;
-  private receiveChain: Promise<void> = Promise.resolve();
+  private receiving = false;
+  private readonly waitingReceives: { run: () => void; discard: () => void }[] = [];
   private sendChain: Promise<unknown> = Promise.resolve();
   private lifecycle: Promise<unknown> = Promise.resolve();
   private queuedSends = 0;
@@ -54,7 +64,7 @@ export class QqOneBotSession {
   private capabilities = structuredClone(TEXT_CAPABILITIES);
   private mediaProbe: Promise<void> | null = null;
 
-  constructor(private readonly options: QqSessionOptions) {
+  constructor(private readonly options: QqDriverSessionOptions) {
     if (!validateRuntimeConfig(options.config) || !Number.isSafeInteger(options.runtimeEpoch) || options.runtimeEpoch < 0) {
       throw new Error("Invalid QQ module initialization");
     }
@@ -72,6 +82,7 @@ export class QqOneBotSession {
       ...this.config.listen, accessToken: options.accessToken, expectedSelfId: this.config.expectedSelfId,
       actionTimeoutMs: options.actionTimeoutMs,
       onClientConnected: async (client, selfId) => {
+        this.invalidateConnection();
         this.mediaProbe = null;
         this.spool.revoke();
         this.capabilities = structuredClone(TEXT_CAPABILITIES);
@@ -88,13 +99,14 @@ export class QqOneBotSession {
         // must not overwrite capabilities after stop or a newer connection.
         if (this.options.mediaTransfer === "chunked-v1") this.mediaProbe = probeMedia(client, TEXT_CAPABILITIES, check).then((capabilities) => {
           check(); this.capabilities = capabilities;
-          this.options.onCapabilities?.(structuredClone(capabilities));
+          if (this.options.onMediaCapabilities) this.options.onMediaCapabilities(structuredClone(capabilities), epoch);
+          else this.options.onCapabilities?.(structuredClone(capabilities));
         }).catch(() => undefined);
         this.setStatus({ phase: "running", selfId, connectionEpoch: epoch });
       },
-      onClientDisconnected: () => { this.spool.revoke(); this.capabilities = structuredClone(TEXT_CAPABILITIES); this.options.onCapabilities?.(structuredClone(this.capabilities)); this.client = null; this.setStatus({ phase: "waiting-backend" }); },
+      onClientDisconnected: () => { this.invalidateConnection(); this.spool.revoke(); this.capabilities = structuredClone(TEXT_CAPABILITIES); this.options.onCapabilities?.(structuredClone(this.capabilities)); this.client = null; this.setStatus({ phase: "waiting-backend" }); },
       onEvent: (event, client) => this.receive(event, client),
-      onError: (code) => options.onDiagnostic?.(code),
+      onError: (code) => this.reportDiagnostic(code),
     });
     if (!validateCapabilitySnapshot(TEXT_CAPABILITIES)) throw new Error("Invalid built-in capability declaration");
   }
@@ -120,10 +132,28 @@ export class QqOneBotSession {
     return next;
   }
   quiesce(): void { this.accepting = false; }
+  private reportDiagnostic(code: Parameters<NonNullable<QqSessionOptions["onDiagnostic"]>>[0] | Parameters<NonNullable<QqDriverSessionOptions["onEventDiagnostic"]>>[0]): void {
+    try {
+      const result = code === "stale" || code === "duplicate" ? this.options.onEventDiagnostic?.(code) : this.options.onDiagnostic?.(code);
+      // TypeScript permits async functions in void callbacks; observe their rejections too.
+      if (result !== undefined) void Promise.resolve(result).catch(() => undefined);
+    } catch { /* Diagnostics must not interrupt session cleanup or delivery. */ }
+  }
+  private invalidateConnection(): void {
+    try {
+      const result = this.options.onConnectionReset?.();
+      if (result !== undefined) void Promise.resolve(result).catch(() => this.reportDiagnostic("event"));
+    } catch { this.reportDiagnostic("event"); }
+    for (const work of this.waitingReceives.splice(0)) {
+      work.discard();
+      this.reportDiagnostic("stale");
+    }
+  }
   stop(): Promise<void> {
     // Invalidate work immediately, even if start() is still awaiting bind.
     this.accepting = false;
     this.generation++;
+    this.invalidateConnection();
     this.spool.revoke();
     this.capabilities = structuredClone(TEXT_CAPABILITIES);
     this.options.onCapabilities?.(structuredClone(this.capabilities));
@@ -134,7 +164,7 @@ export class QqOneBotSession {
       this.client = null;
       this.status = { phase: "waiting-backend" };
       this.seen.clear();
-      this.receiveChain = Promise.resolve();
+      this.receiving = false;
       // Never await a host callback during shutdown. No late callback can emit
       // another message because receive() checks generation after all awaits.
     });
@@ -154,15 +184,17 @@ export class QqOneBotSession {
     const mediaProbe = this.mediaProbe;
     const hasMedia = Array.isArray(value.message) && value.message.some((segment) => segment &&
       ["image", "mface", "record", "file", "video"].includes(segment.type));
-    const next = this.receiveChain.then(async () => {
+    const processMessage = async () => {
       if (hasMedia && mediaProbe) await mediaProbe;
-      if (!this.accepting || generation !== this.generation || this.client !== client || this.server.client !== client) return;
+      if (!this.accepting || generation !== this.generation || this.client !== client || this.server.client !== client) {
+        this.reportDiagnostic("stale"); return;
+      }
       const now = Date.now();
       for (const [id, expires] of this.seen) if (expires <= now) this.seen.delete(id);
       const eventId = oneBotMessageEventId(value, this.config.expectedSelfId);
-      // The receive chain is serial, so even duplicates queued during the first
+      // Delivery is serial, so even duplicates queued during the first
       // download are dropped before allocating any new media handles.
-      if (this.seen.has(eventId)) return;
+      if (this.seen.has(eventId)) { this.reportDiagnostic("duplicate"); return; }
       // Until successful host delivery, this receive owns every resolved handle.
       // Normalization may fail after downloads (for example placeholder overflow).
       const downloaded: string[] = [];
@@ -180,7 +212,9 @@ export class QqOneBotSession {
             return media;
           } } : {}),
         });
-        if (!this.accepting || generation !== this.generation || epoch !== this.connectionEpoch || this.server.client !== client) return;
+        if (!this.accepting || generation !== this.generation || epoch !== this.connectionEpoch || this.server.client !== client) {
+          this.reportDiagnostic("stale"); return;
+        }
         if (this.seen.size >= 4096) this.seen.delete(this.seen.keys().next().value!);
         this.seen.set(message.eventId, Date.now() + 10 * 60_000);
         await this.options.onInbound(message);
@@ -190,9 +224,21 @@ export class QqOneBotSession {
           try { this.spool.release(epoch, mediaId); } catch { /* already revoked by disconnect/stop */ }
         }
       }
+    };
+    // The socket admits at most 64 events. A reconnect discards its predecessor's
+    // waiting entries immediately, while the one already dispatched still owns its ACK.
+    return new Promise<void>((resolve, reject) => {
+      const run = () => {
+        this.receiving = true;
+        void processMessage().then(resolve, reject).finally(() => {
+          if (generation !== this.generation) return;
+          this.receiving = false;
+          this.waitingReceives.shift()?.run();
+        });
+      };
+      if (this.receiving) this.waitingReceives.push({ run, discard: resolve });
+      else run();
     });
-    this.receiveChain = next.catch(() => undefined);
-    return next;
   }
   private checkMediaEpoch(epoch: number): void {
     if (!this.running || !this.client || this.server.client !== this.client || epoch !== this.connectionEpoch || !this.capabilities.backend.napcatStream) throw new Error("Media unavailable");

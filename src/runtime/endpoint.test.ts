@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { QqProtocolEndpoint } from "./endpoint";
-import { TEXT_CAPABILITIES } from "./session";
-import type { QqBackendStatus, QqEnvelope, QqMethod, QqRequestPayloads } from "../contract";
+import { TEXT_CAPABILITIES, type QqDriverSessionOptions } from "./session";
+import { eventDiagnostics } from "../index";
+import type { QqBackendStatus, QqEnvelope, QqInboundMessageV1, QqMethod, QqRequestPayloads } from "../contract";
 
 function request<K extends QqMethod>(method: K, payload: QqRequestPayloads[K], id: string = method) {
   return { kind: "request", apiVersion: { major: 1, minor: 0 }, instanceId: "instance", runtimeEpoch: 5,
@@ -10,6 +11,95 @@ function request<K extends QqMethod>(method: K, payload: QqRequestPayloads[K], i
 const initialize = { config: { configRevision: 0, listen: { host: "127.0.0.1", port: 3001 }, expectedSelfId: "10001",
   allowedPrivateUserIds: ["10002"], allowedGroupIds: [], groupRequireMention: true }, credentials: { accessToken: "secret" } };
 describe("QqProtocolEndpoint", () => {
+  it.each([false, true])("keeps inbound, ACK and lifecycle semantics with throwing diagnostic subscribers: %s", async (throwDiagnostics) => {
+    vi.useFakeTimers();
+    const throwing = vi.fn(() => { throw new Error("diagnostic subscriber failed"); });
+    const rejecting = vi.fn();
+    const rejectDiagnostic = async () => { rejecting(); throw new Error("diagnostic subscriber rejected"); };
+    const observer = vi.fn();
+    if (throwDiagnostics) {
+      eventDiagnostics.subscribe(throwing);
+      eventDiagnostics.subscribe(rejectDiagnostic);
+      eventDiagnostics.subscribe(observer);
+    }
+    const output: QqEnvelope[] = [];
+    let session!: QqDriverSessionOptions;
+    const endpoint = new QqProtocolEndpoint(value => output.push(value), options => {
+      session = options;
+      return { start: async () => ({ phase: "running", selfId: "10001", connectionEpoch: 1 }),
+        stop: async () => { options.onCapabilities?.(TEXT_CAPABILITIES); }, quiesce: vi.fn(), send: vi.fn() };
+    });
+    const message = (eventId: string, connectionEpoch = 1): QqInboundMessageV1 => ({
+      eventId, backendMessageId: "42", selfId: "10001", connectionEpoch, configRevision: 0, conversation: { type: "private", peerId: "10002" },
+      senderId: "10002", text: "hello", timestampMs: 123, attachments: [{ kind: "image", mediaId: "handle", mime: "image/png" }],
+    });
+    const identity = { kind: "event", apiVersion: { major: 1, minor: 0 }, instanceId: "instance", runtimeEpoch: 5 };
+    try {
+      await endpoint.receive(request("hello", {}));
+      await endpoint.receive(request("initialize", initialize));
+      await endpoint.receive(request("start", {}));
+      session.onDiagnostic!("overloaded");
+      session.onEventDiagnostic!("duplicate");
+      for (const outcome of ["accepted", "busy", "rejected-policy", "unsupported", "duplicate", "stale-instance"] as const) {
+        const payload = message(outcome);
+        let settled = false;
+        const waiting = Promise.resolve(session.onInbound(payload)).then(() => { settled = true; });
+        expect(output.at(-1)).toEqual({ ...identity, event: "inbound", payload });
+        await Promise.resolve();
+        expect(settled).toBe(false);
+        await endpoint.receive(request("ackInbound", { eventId: outcome, outcome }, "ack_" + outcome));
+        expect(output.at(-1)).toMatchObject({ ok: true, payload: {} });
+        await waiting;
+      }
+      const timeout = session.onInbound(message("timed"));
+      await vi.advanceTimersByTimeAsync(30_000);
+      await timeout;
+      await endpoint.receive(request("ackInbound", { eventId: "timed", outcome: "accepted" }, "lateAck"));
+      expect(output.at(-1)).toMatchObject({ ok: true, payload: {} });
+      const old = session.onInbound(message("old"));
+      // Replacement invalidates the old socket before the next login finishes.
+      session.onConnectionReset!();
+      await expect(session.onInbound(message("during_login"))).rejects.toThrow("stale");
+      session.onStatus!({ phase: "waiting-backend" });
+      await expect(session.onInbound(message("late"))).rejects.toThrow("stale");
+      session.onStatus!({ phase: "running", selfId: "10001", connectionEpoch: 2 });
+      await expect(session.onInbound(message("late"))).rejects.toThrow("stale");
+      const before = output.length;
+      session.onMediaCapabilities!(TEXT_CAPABILITIES, 1);
+      session.onStatus!({ phase: "running", selfId: "10001", connectionEpoch: 1 });
+      expect(output).toHaveLength(before);
+      const current = session.onInbound(message("current", 2));
+      await expect(session.onInbound(message("current", 2))).rejects.toThrow("duplicate");
+      await endpoint.receive(request("stop", {}));
+      await Promise.all([old, current]);
+      expect(output.at(-2)).toEqual({ ...identity, event: "capability-changed", payload: TEXT_CAPABILITIES });
+      await expect(session.onInbound(message("after_stop", 2))).rejects.toThrow("stale");
+      expect(output.filter(v => v.kind === "event" && v.event === "inbound")).toHaveLength(9);
+      expect(vi.getTimerCount()).toBe(0);
+      await endpoint.receive(request("start", {}, "restart"));
+      session.onStatus!({ phase: "running", selfId: "10001", connectionEpoch: 3 });
+      const closing = session.onInbound(message("closing", 3));
+      await endpoint.close();
+      await closing;
+      expect(vi.getTimerCount()).toBe(0);
+      if (throwDiagnostics) {
+        for (const reason of ["overloaded", "timeout", "stale", "duplicate", "released"]) {
+          expect(observer).toHaveBeenCalledWith(expect.objectContaining({ driverId: "onebot", reason }), "qfca.events");
+        }
+        expect(throwing).toHaveBeenCalledTimes(observer.mock.calls.length);
+        expect(rejecting).toHaveBeenCalledTimes(observer.mock.calls.length);
+        eventDiagnostics.unsubscribe(observer);
+        const count = observer.mock.calls.length;
+        session.onDiagnostic!("event");
+        expect(observer).toHaveBeenCalledTimes(count);
+      }
+    } finally {
+      eventDiagnostics.unsubscribe(throwing);
+      eventDiagnostics.unsubscribe(rejectDiagnostic);
+      eventDiagnostics.unsubscribe(observer);
+      await endpoint.close(); vi.useRealTimers();
+    }
+  });
   it.each([
     { phase: "running" as const, selfId: "10001", connectionEpoch: -1 },
     { phase: "waiting-backend" as const, unexpected: () => undefined },

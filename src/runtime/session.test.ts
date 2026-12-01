@@ -2,8 +2,10 @@ import { createServer } from "node:net";
 import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
-import { QqOneBotSession, TEXT_CAPABILITIES, type QqSessionOptions } from "./session";
-import { validateInboundMessage, type QqRuntimeConfig, type QqInboundMessageV1, type QqSendRequestV1, type QqMedia } from "../contract";
+import { QqOneBotSession, TEXT_CAPABILITIES, type QqSessionOptions, type QqDriverSessionOptions } from "./session";
+import { QqProtocolEndpoint } from "./endpoint";
+import { eventDiagnostics } from "../core/event/bus";
+import { validateInboundMessage, type QqRuntimeConfig, type QqInboundMessageV1, type QqSendRequestV1, type QqMedia, type QqEnvelope, type QqMethod, type QqRequestPayloads, type QqCapabilitySnapshot } from "../contract";
 
 async function freePort(): Promise<number> {
   const server = createServer();
@@ -15,7 +17,7 @@ async function freePort(): Promise<number> {
 type Action = { action: string; echo: string; params: Record<string, unknown> };
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
-async function fixture(response?: (action: Action, socket: WebSocket) => boolean, selfId = "10001", onInbound?: (message: QqInboundMessageV1) => Promise<void>, controls: Pick<QqSessionOptions, "sendBudgetMs" | "sendDelayMs" | "actionTimeoutMs" | "mediaTransfer" | "normalizationBudgetMs"> = {}) {
+async function fixture(response?: (action: Action, socket: WebSocket) => boolean, selfId = "10001", onInbound?: (message: QqInboundMessageV1) => Promise<void>, controls: Pick<QqDriverSessionOptions, "sendBudgetMs" | "sendDelayMs" | "actionTimeoutMs" | "mediaTransfer" | "normalizationBudgetMs" | "onDiagnostic" | "onEventDiagnostic" | "onConnectionReset" | "onCapabilities"> = {}) {
   const inbound: QqInboundMessageV1[] = [];
   const config: QqRuntimeConfig = { configRevision: 3, listen: { host: "127.0.0.1", port: await freePort() },
     expectedSelfId: "10001", allowedPrivateUserIds: ["10002"], allowedGroupIds: ["20001"], groupRequireMention: true };
@@ -82,6 +84,18 @@ describe("QqOneBotSession", () => {
     expect(f.inbound.every(validateInboundMessage)).toBe(true);
     expect(f.inbound[1]).toMatchObject({ conversation: { type: "group", groupId: "20001" }, text: "群消息", configRevision: 3 });
     expect(f.inbound[0]).not.toHaveProperty("channel");
+  });
+  it("continues delivery when duplicate-message diagnostics reject asynchronously", async () => {
+    const report = vi.fn();
+    const f = await fixture(undefined, "10001", undefined, { onEventDiagnostic: async code => {
+      report(code);
+      if (code === "duplicate") throw new Error("diagnostic failed");
+    } });
+    f.socket.send(JSON.stringify(f.message()));
+    f.socket.send(JSON.stringify(f.message()));
+    f.socket.send(JSON.stringify(f.message({ message_id: 5002 })));
+    await vi.waitFor(() => expect(f.inbound.map(m => m.backendMessageId)).toEqual(["5001", "5002"]));
+    expect(report).toHaveBeenCalledWith("duplicate");
   });
   it("delivers an ordinary plain message from the simulated backend", async () => {
     const f = await fixture();
@@ -175,6 +189,34 @@ describe("QqOneBotSession", () => {
     expect(f.session.info?.port).toBe(f.config.listen.port);
     await Promise.all([f.session.stop(), f.session.stop()]);
   });
+  it.each(["none", "sync", "async"])("releases old socket backlogs across reconnects while preserving the outstanding host ACK (diagnostics: %s)", async (diagnosticFailure) => {
+    let ack!: () => void;
+    const pending = new Promise<void>(resolve => { ack = resolve; });
+    const report = vi.fn();
+    const onDiagnostic = (code: string) => {
+      report(code);
+      if (code === "stale" && diagnosticFailure === "sync") throw new Error("diagnostic failed");
+      if (code === "stale" && diagnosticFailure === "async") return Promise.reject(new Error("diagnostic failed"));
+    };
+    const f = await fixture(undefined, "10001", async message => {
+      if (message.backendMessageId === "5001") await pending;
+    }, { onDiagnostic, onEventDiagnostic: onDiagnostic });
+    try {
+      let socket = f.socket;
+      for (const epoch of [1, 2]) {
+        report.mockClear();
+        for (let i = 0; i < 65; i++) socket.send(JSON.stringify(f.message({ message_id: 5001 + i })));
+        await vi.waitFor(() => expect(report).toHaveBeenCalledWith("overloaded"));
+        socket = await f.connect();
+        await vi.waitFor(() => expect(f.session.getStatus()).toMatchObject({ connectionEpoch: epoch + 1 }));
+        expect(report.mock.calls.filter(([code]) => code === "stale")).toHaveLength(epoch === 1 ? 63 : 64);
+      }
+      socket.send(JSON.stringify(f.message({ message_id: 6000 })));
+      expect(f.inbound.map(m => m.backendMessageId)).toEqual(["5001"]);
+      ack();
+      await vi.waitFor(() => expect(f.inbound.map(m => m.backendMessageId)).toEqual(["5001", "6000"]));
+    } finally { ack(); }
+  });
   it("does not let an old host callback block the next listener generation", async () => {
     const f = await fixture(undefined, "10001", async (message) => {
       if (message.backendMessageId === "5001") await new Promise<void>(() => undefined);
@@ -187,6 +229,40 @@ describe("QqOneBotSession", () => {
     await vi.waitFor(() => expect(f.session.getStatus()).toMatchObject({ connectionEpoch: 2 }));
     replacement.send(JSON.stringify(f.message({ message_id: 5002 })));
     await vi.waitFor(() => expect(f.inbound).toHaveLength(2));
+  });
+  it.each(["diagnostic-sync", "diagnostic-async", "reset-sync", "reset-async"])("settles all queued receives and stops even when callbacks fail: %s", async (failure) => {
+    let ack!: () => void;
+    const pending = new Promise<void>(resolve => { ack = resolve; });
+    const report = vi.fn();
+    const onDiagnostic = (code: string) => {
+      report(code);
+      if (code === "stale" && failure === "diagnostic-sync") throw new Error("diagnostic failed");
+      if (code === "stale" && failure === "diagnostic-async") return Promise.reject(new Error("diagnostic failed"));
+    };
+    let failReset = false;
+    const reset = () => {
+      if (failReset && failure === "reset-sync") throw new Error("reset failed");
+      if (failReset && failure === "reset-async") return Promise.reject(new Error("reset failed"));
+    };
+    const f = await fixture(undefined, "10001", async message => {
+      if (message.backendMessageId === "5001") await pending;
+    }, { onDiagnostic, onEventDiagnostic: onDiagnostic, onConnectionReset: reset });
+    try {
+      failReset = true;
+      for (let i = 0; i < 65; i++) f.socket.send(JSON.stringify(f.message({ message_id: 5001 + i })));
+      await vi.waitFor(() => expect(report).toHaveBeenCalledWith("overloaded"));
+      expect(f.inbound.map(m => m.backendMessageId)).toEqual(["5001"]);
+      await expect(f.session.stop()).resolves.toBeUndefined();
+      expect(report.mock.calls.filter(([code]) => code === "stale")).toHaveLength(63);
+      if (failure.startsWith("reset")) await vi.waitFor(() => expect(report).toHaveBeenCalledWith("event"));
+      expect(f.session.info).toBeNull();
+      expect(f.session.getStatus()).toEqual({ phase: "waiting-backend" });
+      await f.session.start();
+      const replacement = await f.connect();
+      await vi.waitFor(() => expect(f.session.getStatus()).toMatchObject({ connectionEpoch: 2 }));
+      replacement.send(JSON.stringify(f.message({ message_id: 6000 })));
+      await vi.waitFor(() => expect(f.inbound.map(m => m.backendMessageId)).toEqual(["5001", "6000"]));
+    } finally { failReset = false; ack(); }
   });
   it("caps in-flight action timeout by the total send budget", async () => {
     const f = await fixture((action) => action.action.startsWith("send_"), "10001", undefined, { sendBudgetMs: 30, actionTimeoutMs: 1000 });
@@ -250,6 +326,25 @@ function uploadPart(f: Awaited<ReturnType<typeof mediaFixture>>, request: QqSend
 }
 
 describe('NapCat media session', () => {
+  it("keeps legacy public diagnostic codes and single-argument capability callbacks", async () => {
+    const snapshots: QqCapabilitySnapshot[] = [];
+    const legacyCodes: ("transport" | "handshake" | "event" | "overloaded")[] = [];
+    const onDiagnostic = (code: typeof legacyCodes[number]) => { legacyCodes.push(code); };
+    const options: Pick<QqSessionOptions, "onDiagnostic" | "onCapabilities"> = {
+      onDiagnostic, onCapabilities: snapshots.push.bind(snapshots),
+    };
+    const f = await fixture(napcatFake(), "10001", undefined, { ...options, mediaTransfer: "chunked-v1" });
+    await vi.waitFor(() => expect(f.session.getCapabilities().backend.napcatStream).toBe(true));
+    expect(snapshots).toHaveLength(2);
+    expect(snapshots).toEqual([TEXT_CAPABILITIES, f.session.getCapabilities()]);
+    f.socket.send(JSON.stringify(f.message()));
+    f.socket.send(JSON.stringify(f.message()));
+    f.socket.send(JSON.stringify(f.message({ message_id: 5002 })));
+    await vi.waitFor(() => expect(f.inbound.map(message => message.backendMessageId)).toEqual(["5001", "5002"]));
+    expect(legacyCodes).toEqual([]);
+    await f.session.stop();
+    expect(snapshots).toEqual([TEXT_CAPABILITIES, expect.objectContaining({ backend: { napcatStream: true } }), TEXT_CAPABILITIES]);
+  });
   it.each(["image", "audio", "file", "video"] as const)("delivers %s caption as bounded text after the attachment and acknowledges both", async (kind) => {
     const f = await mediaFixture(); const request = f.request();
     request.parts = [uploadPart(f, request, { kind, caption: "媒体说明 🌸" })];
@@ -637,6 +732,65 @@ it('host rejection releases all current media and preserves earlier delivery', a
  for (const a of f.inbound[1].attachments!) expect(() => f.session.mediaRead({connectionEpoch:1,mediaId:a.mediaId,eventId:f.inbound[1].eventId,offset:0,limit:65536})).toThrow();
  const reserved = Array.from({length:254},(_,i) => f.session.mediaBeginUpload({connectionEpoch:1,operationId:`qa_${i}`,conversation:{type:'private',peerId:'10002'},media:{kind:'file',size:1},sha256:'0'.repeat(64)}));
  for(const r of reserved) f.session.mediaRelease({connectionEpoch:1,...r});
+});
+
+it("preserves ACKed attachment ownership when the endpoint output subsequently throws", async () => {
+  const port = await freePort();
+  const output: QqEnvelope[] = [];
+  const inbound: QqInboundMessageV1[] = [];
+  const acks: Promise<boolean>[] = [];
+  const diagnostics = vi.fn();
+  const request = <K extends QqMethod>(method: K, payload: QqRequestPayloads[K], id: string = method) => ({
+    kind: "request", apiVersion: { major: 1, minor: 0 }, instanceId: "media-test", runtimeEpoch: 1,
+    requestId: id, method, payload,
+  });
+  const endpoint = new QqProtocolEndpoint(value => {
+    output.push(value);
+    if (value.kind !== "event" || value.event !== "inbound") return;
+    const message = value.payload;
+    inbound.push(message);
+    if (message.backendMessageId !== "5002") {
+      acks.push(endpoint.receive(request("ackInbound", { eventId: message.eventId, outcome: "accepted" }, "ack_" + message.backendMessageId)));
+    }
+    if (message.backendMessageId !== "5003") throw new Error("output failed");
+  });
+  let socket: WebSocket | undefined;
+  eventDiagnostics.subscribe(diagnostics);
+  try {
+    await endpoint.receive(request("hello", {}));
+    await endpoint.receive(request("initialize", {
+      config: { configRevision: 1, listen: { host: "127.0.0.1", port }, expectedSelfId: "10001",
+        allowedPrivateUserIds: ["10002"], allowedGroupIds: [], groupRequireMention: true },
+      credentials: { accessToken: "test-secret" }, mediaTransfer: "chunked-v1",
+    }));
+    await endpoint.receive(request("start", {}));
+    const peer = socket = new WebSocket("ws://127.0.0.1:" + port + "/onebot/v11/ws", {
+      headers: { Authorization: "Bearer test-secret", "X-Self-ID": "10001" },
+    });
+    const backend = napcatFake();
+    peer.on("message", raw => {
+      const action = JSON.parse(raw.toString()) as Action;
+      if (!backend(action, peer)) peer.send(JSON.stringify({ status: "ok", retcode: 0, echo: action.echo, data: { user_id: "10001" } }));
+    });
+    await new Promise<void>((resolve, reject) => { peer.once("open", resolve); peer.once("error", reject); });
+    await vi.waitFor(() => expect(output.some(value => value.kind === "event" && value.event === "capability-changed" && value.payload.backend.napcatStream)).toBe(true));
+    for (const messageId of [5001, 5001, 5002, 5003]) {
+      peer.send(JSON.stringify({ post_type: "message", self_id: 10001, user_id: 10002, message_type: "private", message_id: messageId,
+        message: messageId === 5003 ? "barrier" : [{ type: "image", data: { file: "fixture" } }] }));
+    }
+    await vi.waitFor(() => expect(inbound.map(message => message.backendMessageId)).toEqual(["5001", "5002", "5003"]));
+    expect(diagnostics).toHaveBeenCalledWith({ driverId: "onebot", reason: "duplicate" }, "qfca.events");
+    expect(await Promise.all(acks)).toEqual([true, true]);
+    expect(output).toContainEqual(expect.objectContaining({ kind: "response", responseTo: "ack_5001", ok: true }));
+    for (const message of inbound.slice(0, 2)) {
+      expect(message.attachments).toHaveLength(1);
+      await endpoint.receive(request("mediaRead", { connectionEpoch: message.connectionEpoch, eventId: message.eventId,
+        mediaId: message.attachments![0].mediaId, offset: 0, limit: 65536 }, "read_" + message.backendMessageId));
+    }
+    expect(output).toContainEqual(expect.objectContaining({ kind: "response", responseTo: "read_5001", ok: true,
+      payload: { data: Buffer.from("download bytes").toString("base64"), eof: true } }));
+    expect(output).toContainEqual(expect.objectContaining({ kind: "response", responseTo: "read_5002", ok: false, error: { code: "internal" } }));
+  } finally { eventDiagnostics.unsubscribe(diagnostics); socket?.terminate(); await endpoint.close(); }
 });
 it('quiesce during second download releases earlier and partial handles', async () => {
  let quiesce: (()=>void)|undefined;

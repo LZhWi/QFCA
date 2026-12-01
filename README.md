@@ -23,6 +23,25 @@ Cyrene-Agent 的**独立可选 QQ 模块**，通过专属进程接口接入，�
 - 真实 QQ/NapCat、Windows 安装包和 Electron utilityProcess 端到端验收。CI 的假后端不等于真实 QQ 验证。
 - 主仓默认包移除旧 QQ 实现。此仓不修改主仓启动路径，也不自动切换用户账号或配置。
 
+## Driver 事件交付
+
+内部 `QfcaEvent` 用 `driverId` 和 `accountId` 标识来源，`event` 决定 `payload` 的类型。每条事件携带 `eventId`、毫秒时间戳 `timestamp`，连接相关事件还携带产生它的 `connectionEpoch`。一个总线最多注册 8 个 Driver 实例，每个实例绑定一个账号。
+
+| 投递策略 | 每个 Driver 的在途上限 | 满额时的结果 |
+| --- | ---: | --- |
+| 可靠消息 | 64 | 返回 `backpressure`，生产者保留事件，可以在释放容量后用同一 ID 再次提交。 |
+| 尽力交付的非消息事件 | 16 | 返回 `dropped` 并报告诊断。其他 Driver 和可靠消息的额度独立。 |
+
+总线按调用顺序同步派发，等待 ACK 的事件占用额度。满额时不创建额外等待队列。OneBot 会话沿用串行入站和 WebSocket 层的 64 条上限，宿主收到的仍是原始 `inbound` 载荷。任一合法 `ackInbound` 结果都释放等待，未知或迟到的 ACK 也返回空成功响应。30 秒未确认会释放额度并报告 `timeout`。超时和停止均不触发重放。状态和能力变化在调用内完成派发，因此等待消息 ACK 不会推迟这两类通知。
+
+派发器收到同步 ACK 后再抛出异常时，总线仍报告 `dispatch-failed` 诊断，并以已确认状态结算，保留宿主已收到的附件句柄。未收到 ACK 的派发异常仍按交付失败处理。
+
+同一来源内，在途 ID 始终去重，近期 ID 最多保留 4096 个、有效期 10 分钟。断线立即拒绝旧代次的新到事件，已经交给宿主的消息仍可确认。`drain()` 关闭该来源的新投递，等待已派发事件确认或超时；`release()` 立即结束等待并清空去重历史，`close()` 同时注销来源。OneBot 的 `quiesce` 仍由会话停止接收新消息，`stop` 释放等待，并在返回前发出原有的能力重置通知。
+
+连接替换时立即结清旧连接尚未派发的排队项，并逐条报告 `stale`。已交付的消息继续占用其 ACK 等待，新连接的有效消息按原顺序等待。IPC 1.0 的 ACK 只含事件 ID 和结果；如果在停止清理或去重窗口过期后再次交付同一 ID，迟到的旧 ACK 无法与新 ACK 区分。
+
+进程内可通过开发库入口导出的 `eventDiagnostics.subscribe(listener)` 订阅 `qfca.events`，通过 `eventDiagnostics.unsubscribe(listener)` 取消订阅。订阅回调的同步异常和返回 Promise 的拒绝均独立处理，其他订阅器及事件交付不会因此受影响。总线报告拒绝、去重、满额、超时、停止释放和派发异常的原因及来源标识。OneBot 传输层还报告已有队列溢出（`overloaded`）等诊断。记录不含消息正文、附件内容或访问令牌。诊断订阅入口为 QFCA 自有接口。直接使用 `QqOneBotSession` 的 `onCapabilities` 仍只接收能力快照，`onDiagnostic` 仍只接收原四种诊断代码；连接代次和新增事件诊断由内部 Driver 接线传递。
+
 ## 开发验证
 
 需要 Node 24 和 npm。仓库无安装脚本，依赖来自 npm 官方注册表。
