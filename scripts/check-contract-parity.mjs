@@ -4,13 +4,16 @@ import { createHash } from 'node:crypto';
 import { readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { gitCheckoutEnv } from './git-checkout-env.mjs';
 
 if (!process.argv[2]) throw new Error('Usage: node scripts/check-contract-parity.mjs <Cyrene src/shared/qq-module directory>');
 const host = realpathSync(process.argv[2]);
 const moduleDir = realpathSync(fileURLToPath(new URL('../src/contract/', import.meta.url)));
 assert.notEqual(host, moduleDir, 'Supply the independent Cyrene checkout');
 const baseline = JSON.parse(readFileSync(new URL('../docs/contract-provenance.json', import.meta.url), 'utf8'));
-const hostCommit = execFileSync('git', ['rev-parse', '--verify', 'HEAD^{commit}'], { cwd: host, encoding: 'utf8' }).trim();
+const hostCommit = execFileSync('git', ['rev-parse', '--verify', 'HEAD^{commit}'], {
+  cwd: host, env: gitCheckoutEnv(), encoding: 'utf8',
+}).trim();
 assert.equal(hostCommit, baseline.baseCommit, 'Cyrene checkout HEAD differs from baseCommit');
 for (const [name, expected] of Object.entries(baseline.sha256)) {
   for (const directory of [host, moduleDir]) {
