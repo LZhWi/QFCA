@@ -1,15 +1,16 @@
+import assert from 'node:assert/strict';
 import { spawnSync, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { expect, it, onTestFinished } from 'vitest';
+import { test } from 'node:test';
 import { gitCheckoutEnv } from './git-checkout-env.mjs';
 
-function hostFixture() {
+function hostFixture(t) {
   const checkout = mkdtempSync(join(tmpdir(), 'qfca-host-baseline-'));
-  onTestFinished(() => rmSync(checkout, { recursive: true, force: true }));
+  t.after(() => rmSync(checkout, { recursive: true, force: true }));
   const contract = join(checkout, 'src/shared/qq-module');
   cpSync(new URL('../src/contract/', import.meta.url), contract, { recursive: true });
   const callerGitDir = join(checkout, 'caller.git');
@@ -22,22 +23,22 @@ function hostFixture() {
   git('-c', 'core.autocrlf=false', 'add', 'src');
   git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
     'commit', '--quiet', '--no-gpg-sign', '-m', 'Independent host fixture');
-  expect(existsSync(join(checkout, '.git', 'HEAD'))).toBe(true);
-  expect(existsSync(callerGitDir)).toBe(false);
-  expect(existsSync(callerIndex)).toBe(false);
+  assert.ok(existsSync(join(checkout, '.git', 'HEAD')));
+  assert.ok(!existsSync(callerGitDir));
+  assert.ok(!existsSync(callerIndex));
   return { checkout, contract, env, git };
 }
 
-it('rejects identical host contract files checked out at a different commit', () => {
-  const { contract, env } = hostFixture();
+test('rejects identical host contract files checked out at a different commit', t => {
+  const { contract, env } = hostFixture(t);
   const script = fileURLToPath(new URL('./check-contract-parity.mjs', import.meta.url));
   const result = spawnSync(process.execPath, [script, contract], { env, encoding: 'utf8' });
-  expect(result.status).toBe(1);
-  expect(result.stderr).toContain('Cyrene checkout HEAD differs from baseCommit');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Cyrene checkout HEAD differs from baseCommit/);
 });
 
-it('rejects matching worktrees and manifest hashes when the pinned blob differs', () => {
-  const { checkout, contract, env, git } = hostFixture();
+test('rejects matching worktrees and manifest hashes when the pinned blob differs', t => {
+  const { checkout, contract, env, git } = hostFixture(t);
   const moduleRoot = join(checkout, 'qfca');
   const manifest = JSON.parse(readFileSync(new URL('../docs/contract-provenance.json', import.meta.url), 'utf8'));
   manifest.baseCommit = git('rev-parse', 'HEAD').toString().trim();
@@ -52,6 +53,6 @@ it('rejects matching worktrees and manifest hashes when the pinned blob differs'
   cpSync(new URL('./check-contract-parity.mjs', import.meta.url), script);
   cpSync(new URL('./git-checkout-env.mjs', import.meta.url), join(moduleRoot, 'scripts/git-checkout-env.mjs'));
   const result = spawnSync(process.execPath, [script, contract], { env, encoding: 'utf8' });
-  expect(result.status).toBe(1);
-  expect(result.stderr).toContain(`${manifest.baseCommit}:src/shared/qq-module/validation.ts`);
+  assert.equal(result.status, 1);
+  assert.ok(result.stderr.includes(`${manifest.baseCommit}:src/shared/qq-module/validation.ts`), result.stderr);
 });

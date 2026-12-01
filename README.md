@@ -56,6 +56,8 @@ npm pack --dry-run
 
 开发库入口为 `dist/index.js`，私有进程入口为 `dist/runtime/entry.js`。直接运行 entry 而没有父进程 IPC 会拒绝启动；导入库不会监听端口。宿主通过私有 IPC 提供确认过的账号、配置快照和 token，不能通过 CLI 参数传 token。
 
+`npm test` 可在仅安装 Node 和 npm 的环境运行。需要 Git 的契约集成用例可单独运行 `npm run test:contract-parity`，也会随 `npm run verify` 在本地和 CI 中运行。
+
 CI 还会从 `docs/contract-provenance.json` 记录的 Cyrene 提交检出共享契约，核对 9 个文件并将同一组输入交给两端校验器。本地已有该提交的独立检出时，可运行 `node scripts/check-contract-parity.mjs <Cyrene检出目录>/src/shared/qq-module`。
 
 ## 边界与兼容
