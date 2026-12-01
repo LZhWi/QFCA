@@ -97,6 +97,17 @@ describe("QqOneBotSession", () => {
     await vi.waitFor(() => expect(f.inbound.map(m => m.backendMessageId)).toEqual(["5001", "5002"]));
     expect(report).toHaveBeenCalledWith("duplicate");
   });
+  it("does not consume business identity when a delivery fails before ownership transfer", async () => {
+    const deliver = vi.fn<() => Promise<void>>().mockRejectedValueOnce(new Error("fixture delivery failed")).mockResolvedValue();
+    const f = await fixture(undefined, "10001", deliver);
+    f.socket.send(JSON.stringify(f.message()));
+    await vi.waitFor(() => expect(deliver).toHaveBeenCalledOnce());
+    f.socket.send(JSON.stringify(f.message()));
+    f.socket.send(JSON.stringify(f.message()));
+    f.socket.send(JSON.stringify(f.message({ message_id: 5002 })));
+    await vi.waitFor(() => expect(f.inbound.map(m => m.backendMessageId)).toEqual(["5001", "5001", "5002"]));
+    expect(deliver).toHaveBeenCalledTimes(3);
+  });
   it("delivers an ordinary plain message from the simulated backend", async () => {
     const f = await fixture();
     f.socket.send(JSON.stringify(f.message({ message: "普通文本 🌸" })));

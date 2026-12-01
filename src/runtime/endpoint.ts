@@ -150,6 +150,10 @@ export class QqProtocolEndpoint {
                 payload = { ok: false, error: { code: "unavailable" } };
               } else if (request.payload.operation === "send" && request.payload.input.runtimeEpoch !== request.runtimeEpoch) {
                 payload = { ok: false, error: { code: "invalid-input" } };
+              } else if (request.payload.operation === "send" && request.payload.input.conversation.type === "private"
+                && request.payload.input.replyContext) {
+                // OneBot only composes reply/mention segments for groups.
+                payload = { ok: false, error: { code: "unsupported" } };
               } else payload = await this.router.invoke(request.payload);
             }
             break;

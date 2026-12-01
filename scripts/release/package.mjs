@@ -51,17 +51,27 @@ export function inventory(files) {
   return result;
 }
 export function createCandidate(plan, files) {
+  return createCandidateWithApi(plan, files, API);
+}
+// Only the two known canonical candidate ranges are readable. Never infer
+// another range or change the bytes supplied for signing/rehearsal.
+function candidateApi(value) {
+  if (!exact(value, ['major', 'minMinor', 'maxMinor']) || value.major !== 1 || value.minMinor !== 0
+    || ![0, 1].includes(value.maxMinor)) fail('invalid-candidate');
+  return { major: 1, minMinor: 0, maxMinor: value.maxMinor };
+}
+function createCandidateWithApi(plan, files, apiSupport) {
   const p = validatePlan(plan), entries = inventory(files);
   if (!files.has(ENTRY)) fail('missing-runtime-entry');
   const manifest = Buffer.from(JSON.stringify({ schemaVersion: 1, moduleId: 'qfca', version: p.version, releaseSequence: p.releaseSequence,
-    keyId: p.keyId, issuedAt: p.issuedAt, expiresAt: p.expiresAt, hostVersionRange: p.hostVersionRange, apiSupport: API, targets: p.targets, entry: ENTRY, files: entries }));
+    keyId: p.keyId, issuedAt: p.issuedAt, expiresAt: p.expiresAt, hostVersionRange: p.hostVersionRange, apiSupport, targets: p.targets, entry: ENTRY, files: entries }));
   if (manifest.length > LIMITS.manifest) fail('manifest-too-large');
   return { manifest, files: new Map(entries.map(f => [f.path, Buffer.from(files.get(f.path))])) };
 }
 /** No archive extraction. A transport object is inert and confers no publisher trust. */
 export function encodeUnsigned(candidate) {
   const manifest = JSON.parse(Buffer.from(candidate.manifest).toString('utf8'));
-  const checked = createCandidate(Object.fromEntries(['version', 'releaseSequence', 'keyId', 'issuedAt', 'expiresAt', 'hostVersionRange', 'targets'].map(k => [k, manifest[k]])), candidate.files);
+  const checked = createCandidateWithApi(Object.fromEntries(['version', 'releaseSequence', 'keyId', 'issuedAt', 'expiresAt', 'hostVersionRange', 'targets'].map(k => [k, manifest[k]])), candidate.files, candidateApi(manifest.apiSupport));
   if (!checked.manifest.equals(Buffer.from(candidate.manifest))) fail('invalid-candidate');
   const bytes = Buffer.from(JSON.stringify({ format: 'qfca-unsigned-candidate-v1', manifest: Buffer.from(candidate.manifest).toString('base64'),
     files: [...checked.files].map(([path, data]) => ({ path, data: data.toString('base64') })) }));

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { QqProtocolEndpoint } from "./endpoint";
-import { QQ_RUNTIME_API_SUPPORT, type QqEnvelope, type QqDriverDelivery, type QqInvokeRequest, type QqInboundMessageV1 } from "../contract";
-import type { QqDriverSessionOptions } from "./session";
+import { QQ_RUNTIME_API_SUPPORT, QQ_CONTRACT_LIMITS, validateEnvelope, type QqEnvelope, type QqDriverDelivery, type QqInvokeRequest, type QqInboundMessageV1 } from "../contract";
+import { TEXT_CAPABILITIES, type QqDriverSessionOptions } from "./session";
 
 const binding = { driverId: "onebot", accountId: "10000" };
 const configuration = { config: { configRevision: 1, listen: { host: "127.0.0.1", port: 30001 }, expectedSelfId: "10000",
@@ -97,6 +97,64 @@ describe("QFCA negotiated API 1.1 IPC", () => {
       expect(p.send).not.toHaveBeenCalled();
       await p.request("invoke", sendRequest);
       expect(p.output.at(-1)).toMatchObject({ ok: true, payload: { ok: true, value: { outcome: "sent" } } });
+      expect(p.send).toHaveBeenCalledOnce();
+    } finally { await p.endpoint.close(); }
+  });
+  it("delivers control snapshots even while the best-effort notice window is full", async () => {
+    const p = setup();
+    try {
+      await p.init();
+      for (let i = 0; i < 16; i++) p.session.onDriverNotice!({ code: "degraded" }, 1);
+      const notices = p.output.filter(e => e.kind === "event" && e.event === "driver-event");
+      expect(notices).toHaveLength(16);
+      p.session.onDriverNotice!({ code: "degraded" }, 1);
+      expect(p.output.filter(e => e.kind === "event" && e.event === "driver-event")).toHaveLength(16);
+      const from = p.output.length;
+      p.session.onConnectionReset!();
+      p.session.onCapabilities!(TEXT_CAPABILITIES);
+      p.session.onStatus!({ phase: "waiting-backend" });
+      p.session.onStatus!({ phase: "running", selfId: "10000", connectionEpoch: 2 });
+      p.session.onMediaCapabilities!(TEXT_CAPABILITIES, 2);
+      expect(p.output.slice(from)).toMatchObject([
+        { event: "capability-changed", payload: TEXT_CAPABILITIES },
+        { event: "status", payload: { phase: "waiting-backend" } },
+        { event: "status", payload: { phase: "running", connectionEpoch: 2 } },
+        { event: "capability-changed", payload: TEXT_CAPABILITIES },
+      ]);
+      const delivered = p.session.onInbound(msg(2));
+      expect(p.delivery()).toMatchObject({ event: "message.received", connectionEpoch: 2 });
+      await p.request("ackDelivery", ack(p.delivery()));
+      await delivered;
+    } finally { await p.endpoint.close(); }
+  });
+  it("preserves the whole chat payload when the 1.1 delivery wrapper needs extra space", async () => {
+    const p = setup();
+    try {
+      await p.init();
+      const payload = { ...msg(1), attachments: Array.from({ length: 8 }, (_, i) => ({
+        kind: "file" as const, mediaId: "fixture_" + i, caption: "x".repeat(i < 7 ? 32768 : 0),
+      })) };
+      const legacy = { kind: "event", apiVersion: { major: 1, minor: 0 }, instanceId: "instance",
+        runtimeEpoch: 1, event: "inbound", payload };
+      payload.attachments[7].caption = "x".repeat(QQ_CONTRACT_LIMITS.maxJsonBytes - 64 - Buffer.byteLength(JSON.stringify(legacy)));
+      expect(validateEnvelope(legacy)).toBe(true);
+      const delivered = Promise.resolve(p.session.onInbound(payload));
+      void delivered.catch(() => undefined);
+      expect(p.delivery()).toMatchObject({ event: "message.received", payload });
+      expect(Buffer.byteLength(JSON.stringify(p.output.at(-1)))).toBeGreaterThan(QQ_CONTRACT_LIMITS.maxJsonBytes);
+      await p.request("ackDelivery", ack(p.delivery()));
+      await delivered;
+    } finally { await p.endpoint.close(); }
+  });
+  it("rejects unsupported private replies through invoke without changing the legacy send path", async () => {
+    const p = setup();
+    try {
+      await p.init();
+      const input = { ...sendRequest.input, replyContext: { messageId: "quoted" } };
+      await p.request("invoke", { ...sendRequest, input });
+      expect(p.output.at(-1)).toMatchObject({ ok: true, payload: { ok: false, error: { code: "unsupported" } } });
+      expect(p.send).not.toHaveBeenCalled();
+      await p.request("send", input);
       expect(p.send).toHaveBeenCalledOnce();
     } finally { await p.endpoint.close(); }
   });

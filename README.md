@@ -26,9 +26,9 @@ Cyrene-Agent 的**独立可选 QQ 模块**，通过专属进程接口接入，�
 ## API 1.1 配套候选
 
 - 初次 hello 使用原封不动的 1.0 空载荷和 1.0 响应；支持范围为 1.0–1.1。双方支持 1.1 时，第二次 hello 在 1.0 帧中显式提交 hostApiSupport，响应返回 negotiatedVersion。首个非 hello 的 1.0 请求固定降级，协商后禁止混用版本，不在失败后尝试降级。
-- 1.1 初始化必须显式提供 driverBindings；首阶段仍只有 OneBot、一个已确认账号，绑定必须与 expectedSelfId 一致。listDrivers/getCapabilities/getDriverStatus/invoke 使用该绑定，不允许隐式选路或切换账号。invoke 的能力 ID、版本、操作名、输入和输出使用共享的封闭契约及 Driver 自身描述验证，不支持任意 OneBot action；旧 send/媒体方法在两版均保持原语义。
-- status/capability-changed 保留为即时控制通知；1.1 业务事件使用 driver-event（message.received 或受限 driver.notice），由 ackDelivery 单独确认每次投递。eventId 继续业务去重，deliveryId 每次发布独立生成，ACK 只释放该投递。晚到和重复 ACK 不结算新的投递；不自动重放。1.0 继续 inbound/ackInbound。
-- 非聊天事件仅为受限协议与合成验收，本版不实现其他后端或 QZone。离线候选的 API 范围与 hello 一致；不发布、不改生产信任/安装政策。
+- 1.1 初始化必须显式提供 driverBindings；首阶段仍只有 OneBot、一个已确认账号，绑定必须与 expectedSelfId 一致。listDrivers/getCapabilities/getDriverStatus/invoke 使用该绑定，不允许隐式选路或切换账号。invoke 的能力 ID、版本、操作名、输入和输出使用共享的封闭契约及 Driver 自身描述验证，不支持任意 OneBot action；OneBot 通用 invoke 对未实现的私聊引用/@ 明确返回 unsupported，旧 send/媒体方法在两版均保持原语义。
+- status/capability-changed 保留为即时控制通知；1.1 业务事件使用 driver-event（message.received 或受限 driver.notice），由 ackDelivery 单独确认每次投递。eventId 继续业务去重，deliveryId 每次发布独立生成，ACK 只释放该投递。晚到和重复 ACK 不结算新的投递；不自动重放。聊天 DTO 保持 256 KiB（含附件描述，不含独立二进制传输）；仅 1.1 消息投递为有界外层元数据另留 1 KiB，总 frame 至多 257 KiB，其他帧仍限制 256 KiB。1.0 继续 inbound/ackInbound。
+- 非聊天事件仅为受限协议与合成验收，本版不实现其他后端或 QZone。新离线候选的 API 范围与 hello 一致，旧 1.0 候选读回时保留原始范围和完整性校验；不发布、不改生产信任/安装政策。
 
 ## Driver 事件交付
 
@@ -38,12 +38,13 @@ Cyrene-Agent 的**独立可选 QQ 模块**，通过专属进程接口接入，�
 | --- | ---: | --- |
 | 可靠消息 | 64 | 返回 `backpressure`，生产者保留事件，可以在释放容量后用同一 ID 再次提交。 |
 | 尽力交付的非消息事件 | 16 | 返回 `dropped` 并报告诊断。其他 Driver 和可靠消息的额度独立。 |
+| 即时状态与能力控制通知 | 4 | 独立同步派发，不能等待 ACK；仅重入控制派发满额时报告 `dropped`。 |
 
-总线按调用顺序同步派发，等待 ACK 的事件占用额度。满额时不创建额外等待队列。OneBot 会话沿用串行入站和 WebSocket 层的 64 条上限，API 1.0 宿主收到原始 `inbound` 载荷。任一合法对应版本 ACK 结果都释放等待，未知或迟到的 ACK 也返回空成功响应。30 秒未确认会释放额度并报告 `timeout`。超时和停止均不触发重放。状态和能力变化在调用内完成派发，因此等待消息 ACK 不会推迟这两类通知。
+总线按调用顺序同步派发，等待 ACK 的事件占用额度。满额时不创建额外等待队列。OneBot 会话沿用串行入站和 WebSocket 层的 64 条上限，API 1.0 宿主收到原始 `inbound` 载荷。任一合法对应版本 ACK 结果都释放等待，未知或迟到的 ACK 也返回空成功响应。30 秒未确认会释放额度并报告 `timeout`。超时和停止均不触发重放。状态和能力变化在独立控制额度内同步派发，不受可靠消息或尽力非消息事件 ACK 占用影响。
 
 派发器收到同步 ACK 后再抛出异常时，总线仍报告 `dispatch-failed` 诊断，并以已确认状态结算，保留宿主已收到的附件句柄。未收到 ACK 的派发异常仍按交付失败处理。
 
-同一来源内，在途 ID 始终去重，近期 ID 最多保留 4096 个、有效期 10 分钟。断线立即拒绝旧代次的新到事件，已经交给宿主的消息仍可确认。`drain()` 关闭该来源的新投递，等待已派发事件确认或超时；`release()` 立即结束等待并清空去重历史，`close()` 同时注销来源。OneBot 的 `quiesce` 仍由会话停止接收新消息，`stop` 释放等待，并在返回前发出原有的能力重置通知。
+同一来源内，在途 ID 始终去重，近期 ID 最多保留 4096 个、有效期 10 分钟。Session 仅在入站交付回调成功完成时提交业务去重记录；失败不消费 ID，停止后的旧回调也不会重新插入记录。断线立即拒绝旧代次的新到事件，已经交给宿主的消息仍可确认。`drain()` 关闭该来源的新投递，等待已派发事件确认或超时；`release()` 立即结束等待并清空去重历史，`close()` 同时注销来源。OneBot 的 `quiesce` 仍由会话停止接收新消息，`stop` 释放等待，并在返回前发出原有的能力重置通知。
 
 连接替换时立即结清旧连接尚未派发的排队项，并逐条报告 `stale`。已交付的消息继续占用其 ACK 等待，新连接的有效消息按原顺序等待。IPC 1.0 的 ACK 只含事件 ID 和结果；如果在停止清理或去重窗口过期后再次交付同一 ID，迟到的旧 ACK 无法与新 ACK 区分。
 

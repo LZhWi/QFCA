@@ -1,21 +1,21 @@
 {
   "repository": "LZhWi/Cyrene-Agent",
   "sourceDirectory": "src/shared/qq-module",
-  "baseCommit": "f53ecaeb41b22207389cd352080ea2f7a3b7573d",
+  "baseCommit": "7b50077b13f2fa8f6035557afc6dfeef90068169",
   "companionBranch": "feat/pr4b-2-qq-ipc-1-1",
   "upstreamBaseCommit": "1f0af396ff626db471e5b9c582eabd7424baf49e",
   "status": "unpublished API 1.0/1.1 companion candidate; explicit negotiation and host binding; unchanged installation gates",
   "sha256": {
     "contract.test.ts": "45e3763891cf39759825f6357abc1afe7ff08abce2f5ed7957191313e4581d1f",
-    "driver.test.ts": "06b19e32227ea7f1702d25f68910d952d45be576d2437cef5eea1b56ac927a9b",
-    "driver.ts": "ecd998f400de90f22299cf1e2a59701081f5f05d85258ec28e8fb36dada1e5e6",
+    "driver.test.ts": "c911bc813587197ed3a718381e9095a325b8ed9c7eaab0c8e73858a570b40282",
+    "driver.ts": "538670303f467bc3cdb4c78e28e7fa7a5c6536219210d69486f2ff0a20cf4e7f",
     "index.ts": "b39cdc8f38af4b5138cca22c672388716b95c3a56b52a21b6686d84b8a1352df",
     "media.test.ts": "5042e938fd235d1bb4f131b79e89ba16a9d46f537f137066e3d4244a7dd3ef11",
     "media.ts": "522f52a6ee9c9b097e64eca06b43bc2f873fbd7ef24f3f1dec9550d0a78bdf20",
     "runtime.test.ts": "b108d318ded4c16ea1381bdffb3747c18ac18188c602b31cbf751168b3df37a4",
-    "runtime.ts": "6a12e4b194fe15473abeef0516600d1df7b552e11b8d1b51383c00f48c4f7c60",
+    "runtime.ts": "425d644a395fbf8c7685da9112bc1df119286f6c752d3aeb9ea6172350b76d16",
     "types.ts": "431639326b174a6b75b8561ecd48517f6e98e93253c122c4d404ada76b26fe62",
-    "validation.ts": "4a84f9a66363089c0bdbb743cc3355234059db21d5a0c367a4ef7610ed6b7528",
+    "validation.ts": "b43599144d87fb9de7d6c66a1d0f756e13eb2dbf82bbe2cfdcdb0f1753d8dbbb",
     "version.ts": "2b8a1dc49e62187398372f79ed4224dd67962c550dcd4e81b5074f811ed3c57a"
   }
 }

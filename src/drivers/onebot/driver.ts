@@ -58,7 +58,7 @@ export class OneBotDriver implements Driver {
     const publishCapabilities = (capabilities: QqCapabilitySnapshot, epoch?: number) => {
       if (events.acceptsEpoch(epoch)) this.capabilities = structuredClone(capabilities);
       void events.publish({ ...source, eventId: randomUUID(), event: "driver.capabilities.changed", timestamp: Date.now(),
-        connectionEpoch: epoch, payload: capabilities }, "best-effort");
+        connectionEpoch: epoch, payload: capabilities }, "control");
     };
     this.session = factory({ ...options, onDriverNotice: (notice, connectionEpoch) => {
       void events.publish({ ...source, eventId: randomUUID(), event: "driver.notice", timestamp: Date.now(), connectionEpoch, payload: notice }, "best-effort").catch(() => undefined);
@@ -74,7 +74,7 @@ export class OneBotDriver implements Driver {
         this.statusRevision++;
       }
       void events.publish({ ...source, eventId: randomUUID(), event: "account.status.changed", timestamp: Date.now(),
-        connectionEpoch: epoch, payload: status }, "best-effort");
+        connectionEpoch: epoch, payload: status }, "control");
     }, onCapabilities: capabilities => publishCapabilities(capabilities), onMediaCapabilities: publishCapabilities });
   }
 

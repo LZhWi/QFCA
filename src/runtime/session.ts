@@ -217,10 +217,15 @@ export class QqOneBotSession {
         if (!this.accepting || generation !== this.generation || epoch !== this.connectionEpoch || this.server.client !== client) {
           this.reportDiagnostic("stale"); return;
         }
-        if (this.seen.size >= 4096) this.seen.delete(this.seen.keys().next().value!);
-        this.seen.set(message.eventId, Date.now() + 10 * 60_000);
+        const expires = Date.now() + 10 * 60_000;
         await this.options.onInbound(message);
         delivered = true;
+        // Receives are serial. Commit the identity only after delivery owns the
+        // event, and never reinsert an old generation's ID after stop/restart.
+        if (generation === this.generation) {
+          if (this.seen.size >= 4096) this.seen.delete(this.seen.keys().next().value!);
+          this.seen.set(message.eventId, expires);
+        }
       } finally {
         if (!delivered) for (const mediaId of downloaded) {
           try { this.spool.release(epoch, mediaId); } catch { /* already revoked by disconnect/stop */ }

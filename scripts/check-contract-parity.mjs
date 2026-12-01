@@ -77,6 +77,17 @@ const explicit = { hostApiSupport: hello.apiSupport };
 const event = { kind: 'event', apiVersion: { major: 1, minor: 1 }, instanceId: 'instance', runtimeEpoch: 1, event: 'driver-event',
   payload: { ...binding, event: 'message.received', eventId: message.eventId, deliveryId: 'delivery', timestamp: message.timestampMs,
     connectionEpoch: message.connectionEpoch, payload: message } };
+const largePayload = { ...message, attachments: Array.from({ length: 8 }, (_, i) => ({
+  kind: 'file', mediaId: 'fixture_' + i, caption: 'x'.repeat(i < 7 ? 32768 : 0),
+})) };
+const legacyLarge = { ...event, apiVersion: { major: 1, minor: 0 }, event: 'inbound', payload: largePayload };
+const bytes = value => Buffer.byteLength(JSON.stringify(value));
+const limit = 256 * 1024;
+largePayload.attachments[7].caption = 'x'.repeat(limit - 64 - bytes(legacyLarge));
+const large = { ...event, payload: { ...event.payload, payload: largePayload } };
+assert.ok(bytes(large) > limit);
+const tooLarge = { ...largePayload, text: largePayload.text + 'x'.repeat(limit - bytes(largePayload) + 1) };
+const excessive = { ...large, payload: { ...large.payload, payload: tooLarge } };
 for (const [method, args, expected] of [
   ['validateEnvelope', [req('hello', {}, 0)], true],
   ['validateEnvelope', [req('hello', explicit, 0)], true],
@@ -93,6 +104,10 @@ for (const [method, args, expected] of [
   ['validateResponsePayload', ['getDriverStatus', { ...binding, available: true, connectionEpoch: 1 }, binding, 1], true],
   ['validateResponsePayload', ['getDriverStatus', { ...binding, accountId: 'other', available: false }, binding, 1], false],
   ['validateEnvelope', [event], true],
+  ['validateEnvelope', [legacyLarge], true],
+  ['validateEnvelope', [large], true],
+  ['validateEnvelope', [excessive], false],
+  ['validateEnvelope', [{ ...large, apiVersion: { major: 1, minor: 0 } }], false],
   ['validateEnvelope', [{ ...event, payload: { ...event.payload, eventId: 'other' } }], false],
   ['validateEnvelope', [req('ackDelivery', { deliveryId: 'delivery', outcome: 'accepted' })], true],
   ['validateEnvelope', [req('ackDelivery', { eventId: 'event', outcome: 'accepted' })], false],

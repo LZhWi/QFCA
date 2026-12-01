@@ -7,7 +7,7 @@ export type QfcaEvent<P extends object = Record<string, unknown>> = {
   }
 }[keyof P & string];
 
-type Policy = "reliable" | "best-effort";
+type Policy = "reliable" | "best-effort" | "control";
 type Settlement = "acked" | "timeout" | "released" | "dispatch-failed";
 type Refusal = "duplicate" | "backpressure" | "dropped" | "stale" | "closed" | "wrong-source" | "invalid";
 type Dispatcher<E> = (event: E, deliveryId: string) => "handled" | "await-ack";
@@ -37,7 +37,8 @@ export const eventDiagnostics = {
   },
 };
 
-const quota = { reliable: 64, "best-effort": 16 } as const;
+// Control notifications settle synchronously and never wait behind business ACKs.
+const quota = { reliable: 64, "best-effort": 16, control: 4 } as const;
 const boundedId = (id: string) => typeof id === "string" && id.length > 0 && id.length <= 128;
 
 /** A fixed number of independent driver windows bounds the entire bus, including dedup history. */
@@ -57,7 +58,7 @@ export class EventBus<E extends QfcaEvent = QfcaEvent> {
 export class DriverEvents<E extends QfcaEvent> {
   private readonly pending = new Map<string, (result: Settlement) => void>();
   private readonly deliveries = new Map<string, (result: Settlement) => void>();
-  private readonly count = { reliable: 0, "best-effort": 0 };
+  private readonly count = { reliable: 0, "best-effort": 0, control: 0 };
   private readonly seen = new Map<string, number>();
   private epoch?: number;
   private latestEpoch = -1;
@@ -129,6 +130,7 @@ export class DriverEvents<E extends QfcaEvent> {
       const disposition = this.dispatch(event, deliveryId);
       // A synchronous dispatcher can ACK, stop or close the source before returning.
       if (this.pending.get(eventId) === finish) {
+        if (policy === "control" && disposition !== "handled") throw new Error("Control event cannot await ACK");
         // Only dispatched events consume history; pending already prevents reentrant duplicates.
         remember();
         if (disposition === "handled") finish("acked");
