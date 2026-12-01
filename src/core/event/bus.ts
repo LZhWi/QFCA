@@ -138,7 +138,10 @@ export class DriverEvents<E extends QfcaEvent> {
     return completion;
   }
 
-  ack(eventId: string): void { this.pending.get(eventId)?.("acked"); }
+  ack(eventId: string): void {
+    // Release owns settlement for the entire source, including synchronous diagnostic reentry.
+    if (!this.releasing && !this.closed) this.pending.get(eventId)?.("acked");
+  }
 
   /** Seal admission and share one wait for all previously dispatched ACKs or timeouts. */
   drain(): Promise<void> {

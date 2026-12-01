@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { EventBus, eventDiagnostics, type QfcaEvent } from "./bus";
+import { EventBus, eventDiagnostics, type EventDiagnostic, type QfcaEvent } from "./bus";
 import { DriverManager } from "../driver/manager";
 import type { Driver } from "../driver/types";
 
@@ -146,6 +146,40 @@ describe("bounded driver event delivery", () => {
     try {
       expect(() => source.publish(feed("a", "released"), "reliable")).toThrow("output failed after release");
     } finally { source.close(); }
+  });
+
+  it.each([false, true])("ignores reentrant ACKs during release and permits the same IDs afterwards (release during dispatch: %s)", async (duringDispatch) => {
+    vi.useFakeTimers();
+    let releaseOnSecond = duringDispatch;
+    const dispatch = vi.fn((event: Feed) => {
+      if (releaseOnSecond && event.eventId === "second") {
+        releaseOnSecond = false;
+        source.release();
+      }
+      return "await-ack" as const;
+    });
+    const source = new EventBus<Feed>(dispatch).register("a", "a-account");
+    const report = (diagnostic: Readonly<EventDiagnostic>) => {
+      if (diagnostic.driverId === "a" && diagnostic.eventId === "first" && diagnostic.reason === "released") {
+        source.ack("second");
+      }
+    };
+    eventDiagnostics.subscribe(report);
+    try {
+      const first = source.publish(feed("a", "first"), "reliable");
+      const second = source.publish(feed("a", "second"), "reliable");
+      if (!duringDispatch) source.release();
+      expect(vi.getTimerCount()).toBe(0);
+      const retried = source.publish(feed("a", "second"), "reliable");
+      source.ack("second");
+      expect(await retried).toBe("acked");
+      expect(await Promise.all([first, second])).toEqual(["released", "released"]);
+      const firstAgain = source.publish(feed("a", "first"), "reliable");
+      source.ack("first");
+      expect(await firstAgain).toBe("acked");
+      expect(dispatch).toHaveBeenCalledTimes(4);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { eventDiagnostics.unsubscribe(report); source.close(); }
   });
 
   it("retains the full deduplication history when a new dispatch fails", async () => {
