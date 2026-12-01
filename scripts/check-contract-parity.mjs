@@ -11,11 +11,17 @@ const host = realpathSync(process.argv[2]);
 const moduleDir = realpathSync(fileURLToPath(new URL('../src/contract/', import.meta.url)));
 assert.notEqual(host, moduleDir, 'Supply the independent Cyrene checkout');
 const baseline = JSON.parse(readFileSync(new URL('../docs/contract-provenance.json', import.meta.url), 'utf8'));
-const hostCommit = execFileSync('git', ['rev-parse', '--verify', 'HEAD^{commit}'], {
-  cwd: host, env: gitCheckoutEnv(), encoding: 'utf8',
-}).trim();
+const env = gitCheckoutEnv();
+const git = (...args) => execFileSync('git', ['--no-replace-objects', ...args], { cwd: host, env });
+const hostCommit = git('rev-parse', '--verify', 'HEAD^{commit}').toString().trim();
 assert.equal(hostCommit, baseline.baseCommit, 'Cyrene checkout HEAD differs from baseCommit');
+const tree = `${hostCommit}:${baseline.sourceDirectory}`;
+const committedFiles = git('ls-tree', '--full-tree', '-z', '--name-only', tree).toString().split('\0').filter(name => name.endsWith('.ts'));
+assert.deepEqual(Object.keys(baseline.sha256).sort(), committedFiles.sort(), `Contract inventory differs from ${tree}`);
 for (const [name, expected] of Object.entries(baseline.sha256)) {
+  const object = `${tree}/${name}`;
+  const committed = git('cat-file', 'blob', object);
+  assert.equal(createHash('sha256').update(committed).digest('hex'), expected, object);
   for (const directory of [host, moduleDir]) {
     const source = readFileSync(join(directory, name), 'utf8').replaceAll('\r\n', '\n');
     assert.equal(createHash('sha256').update(source).digest('hex'), expected, join(directory, name));
