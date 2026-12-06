@@ -8,7 +8,7 @@ vi.mock('node:fs', async importOriginal => {
 });
 const spools: MediaSpool[] = [];
 afterEach(() => { for (const spool of spools.splice(0)) spool.dispose(); });
-function fixture(now?: () => number) { const spool = new MediaSpool(now); spools.push(spool); return spool; }
+function fixture(now?: () => number, onReclaimed?: () => void) { const spool = new MediaSpool(now, onReclaimed); spools.push(spool); return spool; }
 const bytes = Buffer.from('hello media');
 const binding = (extra: Partial<UploadBinding> = {}): UploadBinding => ({ connectionEpoch: 1, operationId: 'op', conversation: { type: 'private', peerId: '123' }, media: { kind: 'file', size: bytes.length }, sha256: createHash('sha256').update(bytes).digest('hex'), ...extra });
 describe('MediaSpool', () => {
@@ -41,6 +41,17 @@ describe('MediaSpool', () => {
     finally { unlink.mockRestore(); }
     spool.sweep();
     expect(() => spool.release(1, mediaId)).toThrow();
+  });
+  it('reports retained inbound ownership until a failed revoke is actually reclaimed', () => {
+    const observations: boolean[] = [];
+    const spool = fixture(undefined, () => { observations.push(spool.hasInbound(1, 'old-event')); });
+    spool.beginInbound(1, 'old-event', { kind: 'file', size: bytes.length });
+    expect(spool.hasInbound(1, 'old-event')).toBe(true);
+    expect(spool.hasInbound(2, 'old-event')).toBe(false);
+    const unlink = vi.mocked(fs.unlinkSync).mockImplementationOnce(() => { throw Object.assign(new Error('fixture revoke failure'), { code: 'EACCES' }); });
+    try { spool.revoke(); expect(observations.at(-1)).toBe(true); }
+    finally { unlink.mockRestore(); }
+    spool.sweep(); expect(observations.at(-1)).toBe(false);
   });
   it.each(['a===', 'aA', 'aA==\n', 'aB==', Buffer.alloc(65537).toString('base64'), ''])('rejects noncanonical or oversized chunk', (data) => { expect(() => decodeChunk(data)).toThrow(); });
   it('revokes transfers on bad offset, excess bytes, duplicate final chunk and hash mismatch', () => {

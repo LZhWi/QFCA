@@ -11,6 +11,25 @@ function feed(driverId: string, eventId: string, epoch?: number): Feed {
 afterEach(() => vi.useRealTimers());
 
 describe("bounded driver event delivery", () => {
+  it("releases only the selected pending event without clearing dedup or later deliveries", async () => {
+    const delivered = new Map<string, string>();
+    const source = new EventBus<Feed>((event, deliveryId) => { delivered.set(event.eventId, deliveryId); return "await-ack"; }).register("a", "a-account");
+    try {
+      source.setEpoch(1);
+      const first = source.publish(feed("a", "old", 1), "reliable");
+      source.setEpoch(undefined);
+      source.releaseEvent("old");
+      expect(await first).toBe("released");
+      source.setEpoch(2);
+      expect(await source.publish(feed("a", "old", 2), "reliable")).toBe("duplicate");
+      let settled = false;
+      const second = source.publish(feed("a", "new", 2), "reliable").then(result => { settled = true; return result; });
+      source.releaseEvent("old"); source.ackDelivery(delivered.get("old")!);
+      await Promise.resolve(); expect(settled).toBe(false);
+      source.ackDelivery(delivered.get("new")!);
+      expect(await second).toBe("acked");
+    } finally { source.close(); }
+  });
   it("isolates two synthetic drivers, deduplicates within a source and releases one driver on stop", async () => {
     const delivered: Feed[] = [];
     const bus = new EventBus<Feed>(event => { delivered.push(event); return "await-ack"; });

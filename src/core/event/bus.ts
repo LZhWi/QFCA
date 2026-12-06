@@ -156,6 +156,11 @@ export class DriverEvents<E extends QfcaEvent> {
     if (!this.releasing && !this.closed) this.deliveries.get(deliveryId)?.("acked");
   }
 
+  /** The driver may release its own specific delivery after confirmed resource revocation. */
+  releaseEvent(eventId: string): void {
+    if (!this.releasing && !this.closed) this.pending.get(eventId)?.("released");
+  }
+
   /** Seal admission and share one wait for all previously dispatched ACKs or timeouts. */
   drain(): Promise<void> {
     this.draining ??= new Promise<void>(resolve => {
