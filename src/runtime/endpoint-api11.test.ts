@@ -13,9 +13,10 @@ function setup() {
   const send = vi.fn(async (input: QqInvokeRequest["input"]) => ({ operationId: "operation", outcome: "sent" as const,
     parts: [{ partIndex: 0, outcome: "sent" as const }] }));
   const start = vi.fn(async () => ({ phase: "running" as const, selfId: "10000", connectionEpoch: epoch++ }));
+  const mediaRelease = vi.fn(() => ({}));
   const endpoint = new QqProtocolEndpoint(value => output.push(value), options => {
     session = options;
-    return { start, stop: async () => {}, quiesce: () => {}, send };
+    return { start, stop: async () => {}, quiesce: () => {}, send, mediaRelease };
   });
   let seq = 0;
   const request = (method: string, payload: unknown, minor = 1) => endpoint.receive({
@@ -27,7 +28,7 @@ function setup() {
   };
   const init = async () => { await handshake(); await request("initialize", { ...configuration, driverBindings: [binding] }); await request("start", {}); };
   const delivery = () => (output.filter((e): e is Extract<QqEnvelope, {kind:"event";event:"driver-event"}> => e.kind === "event" && e.event === "driver-event").at(-1)!).payload;
-  return { endpoint, request, output, handshake, init, send, start, get session() { return session; }, delivery };
+  return { endpoint, request, output, handshake, init, send, start, mediaRelease, get session() { return session; }, delivery };
 }
 const sendRequest: QqInvokeRequest = { ...binding, capabilityId: "messaging", capabilityVersion: 1, operation: "send",
   input: { operationId: "operation", runtimeEpoch: 1, connectionEpoch: 1, selfId: "10000", conversation: { type: "private", peerId: "30000" }, parts: [{ kind: "text", text: "hi" }] } };
@@ -35,6 +36,32 @@ const msg = (connectionEpoch: number): QqInboundMessageV1 => ({ eventId: "same-e
   connectionEpoch, configRevision: 1, conversation: { type: "private", peerId: "30000" }, senderId: "30000", timestampMs: 10, text: "hi" });
 const ack = (d: QqDriverDelivery) => ({ deliveryId: d.deliveryId, outcome: "accepted" });
 describe("QFCA negotiated API 1.1 IPC", () => {
+  it("completes a delivery ACK admission synchronously and accounts for media cleanup separately", async () => {
+    const p = setup();
+    try {
+      await p.init();
+      expect(p.session.confirmMediaRelease).toBe(true);
+      const delivery = p.session.onInbound(msg(1));
+      const response = p.request("ackDelivery", ack(p.delivery()));
+      expect(p.output.at(-1)).toMatchObject({ kind: "response", ok: true, payload: {} });
+      // No ACK admission remains pending until the next microtask.
+      expect(Reflect.get(p.endpoint, "pendingDeliveryAcks")).toBe(0);
+      expect(Reflect.get(p.endpoint, "pendingControl")).toBe(0);
+      await response; await delivery;
+
+      const release = p.request("mediaRelease", { connectionEpoch: 1, mediaId: "fixture" });
+      expect(Reflect.get(p.endpoint, "pending")).toBe(0);
+      expect(Reflect.get(p.endpoint, "pendingReleases")).toBe(1);
+      await release;
+      expect(Reflect.get(p.endpoint, "pendingReleases")).toBe(0);
+      expect(p.mediaRelease).toHaveBeenCalledWith({ connectionEpoch: 1, mediaId: "fixture" });
+      expect(p.output.at(-1)).toMatchObject({ kind: "response", ok: true, payload: {} });
+      p.mediaRelease.mockImplementationOnce(() => { throw new Error("fixture cleanup failure"); });
+      await p.request("mediaRelease", { connectionEpoch: 1, mediaId: "fixture" });
+      expect(p.output.at(-1)).toMatchObject({ kind: "response", ok: false, error: { code: "internal" } });
+      expect(Reflect.get(p.endpoint, "pendingReleases")).toBe(0);
+    } finally { await p.endpoint.close(); }
+  });
   it("keeps legacy hello and runtime replies at 1.0, disallows an upgrade after selecting legacy", async () => {
     const p = setup();
     try {
@@ -44,6 +71,7 @@ describe("QFCA negotiated API 1.1 IPC", () => {
       expect(p.output.at(-1)).toMatchObject({ apiVersion: { minor: 0 }, payload: { apiSupport: QQ_RUNTIME_API_SUPPORT } });
       expect(await p.request("listDrivers", {})).toBe(false);
       await p.request("initialize", configuration, 0);
+      expect(p.session.confirmMediaRelease).toBe(false);
       expect(await p.request("hello", { hostApiSupport: QQ_RUNTIME_API_SUPPORT }, 0)).toBe(false);
       await p.request("start", {}, 0);
       const delivered = p.session.onInbound(msg(1));

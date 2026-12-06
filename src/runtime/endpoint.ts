@@ -8,6 +8,7 @@ import { DriverManager } from "../core/driver/manager";
 import { UnsupportedDriverOperationError } from "../core/driver/types";
 import { OneBotDriver, ONEBOT_DRIVER_ID, legacyStatus, oneBotOperation, type SessionFactory, type OneBotEvent } from "../drivers/onebot/driver";
 import { EventBus, eventDiagnostics, type DriverEvents } from "../core/event/bus";
+import { MEDIA_LIMITS } from "./media-spool";
 
 // package metadata is copied into the signed payload. A rehearsal version is
 // explicit and never silently derived by stripping the development suffix.
@@ -27,6 +28,8 @@ export class QqProtocolEndpoint {
   private inFlightRequests = new Set<string>();
   private pending = 0;
   private pendingControl = 0;
+  private pendingDeliveryAcks = 0;
+  private pendingReleases = 0;
   private lifecycle: Promise<unknown> = Promise.resolve();
   private readonly bus = new EventBus<OneBotEvent>((event, deliveryId) => this.dispatch(event, deliveryId));
   private oneBotEvents?: DriverEvents<OneBotEvent>;
@@ -63,13 +66,26 @@ export class QqProtocolEndpoint {
     if (!transferChunk) this.requests.add(request.requestId);
     // Work saturation must not prevent shutdown or inbound pressure relief.
     // Reserve a separate bounded lane; lifecycle ordering remains unchanged.
-    const control = ["quiesce", "stop", "ackInbound", "ackDelivery"].includes(request.method);
-    if (control ? this.pendingControl >= 16 : this.pending >= 64) {
+    const deliveryAck = request.method === "ackDelivery";
+    const release = request.apiVersion.minor === 1 && request.method === "mediaRelease";
+    const control = ["quiesce", "stop", "ackInbound"].includes(request.method);
+    if (deliveryAck ? this.pendingDeliveryAcks >= 80 : release ? this.pendingReleases >= MEDIA_LIMITS.handles
+      : control ? this.pendingControl >= 16 : this.pending >= 64) {
       this.respond(request, "busy"); return true;
     }
     this.inFlightRequests.add(request.requestId);
-    if (control) this.pendingControl++; else this.pending++;
+    if (deliveryAck) this.pendingDeliveryAcks++; else if (release) this.pendingReleases++; else if (control) this.pendingControl++; else this.pending++;
     try {
+      // A delivery ACK has no asynchronous work. Finish and release its own
+      // admission slot in this callback, even if lifecycle work is pending.
+      if (request.method === "ackDelivery") {
+        if (!this.binding) this.respond(request, "not-initialized");
+        else {
+          this.oneBotEvents?.ackDelivery(request.payload.deliveryId);
+          this.respondSuccess(request, {});
+        }
+        return true;
+      }
       const execute = async () => {
         if (this.closed) return;
         let payload: unknown;
@@ -98,6 +114,7 @@ export class QqProtocolEndpoint {
               this.drivers.register(new OneBotDriver({
                 config: request.payload.config, accessToken: request.payload.credentials.accessToken,
                 runtimeEpoch: request.runtimeEpoch, mediaTransfer: request.payload.mediaTransfer,
+                confirmMediaRelease: request.apiVersion.minor === 1,
                 onDiagnostic: reason => eventDiagnostics.publish({ driverId: ONEBOT_DRIVER_ID, reason }),
                 onEventDiagnostic: reason => eventDiagnostics.publish({ driverId: ONEBOT_DRIVER_ID, reason }),
               }, events, this.factory));
@@ -158,11 +175,6 @@ export class QqProtocolEndpoint {
             }
             break;
           }
-          case "ackDelivery": {
-            if (!this.binding) { this.respond(request, "not-initialized"); return; }
-            this.oneBotEvents?.ackDelivery(request.payload.deliveryId);
-            payload = {}; break;
-          }
           case "quiesce": {
             if (!this.drivers.getDriver(ONEBOT_DRIVER_ID)) { this.respond(request, "not-initialized"); return; }
             await this.drivers.quiesceDriver(ONEBOT_DRIVER_ID); payload = {}; break;
@@ -181,8 +193,7 @@ export class QqProtocolEndpoint {
           }
           case "ping": payload = {}; break;
         }
-        if (!validateResponsePayload(request.method, payload, request.payload, request.apiVersion.minor)) throw new Error("Invalid module response");
-        if (!this.closed) this.output({ apiVersion: request.apiVersion, instanceId: request.instanceId, runtimeEpoch: request.runtimeEpoch, kind: "response", responseTo: request.requestId, ok: true, payload });
+        this.respondSuccess(request, payload);
       };
       if (["initialize", "start", "quiesce", "stop"].includes(request.method)) {
         const next = this.lifecycle.then(execute);
@@ -191,10 +202,14 @@ export class QqProtocolEndpoint {
       } else await execute();
     } catch { if (!this.closed) this.respond(request, "internal"); }
     finally {
-      if (control) this.pendingControl--; else this.pending--;
+      if (deliveryAck) this.pendingDeliveryAcks--; else if (release) this.pendingReleases--; else if (control) this.pendingControl--; else this.pending--;
       this.inFlightRequests.delete(request.requestId);
     }
     return true;
+  }
+  private respondSuccess(request: QqRequest, payload: unknown): void {
+    if (!validateResponsePayload(request.method, payload, request.payload, request.apiVersion.minor)) throw new Error("Invalid module response");
+    if (!this.closed) this.output({ apiVersion: request.apiVersion, instanceId: request.instanceId, runtimeEpoch: request.runtimeEpoch, kind: "response", responseTo: request.requestId, ok: true, payload });
   }
   private respond(request: QqRequest, code: QqRuntimeErrorCode): void {
     this.output({ apiVersion: request.apiVersion, instanceId: request.instanceId, runtimeEpoch: request.runtimeEpoch,

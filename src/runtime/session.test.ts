@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import { QqOneBotSession, TEXT_CAPABILITIES, type QqSessionOptions, type QqDriverSessionOptions } from "./session";
 import { QqProtocolEndpoint } from "./endpoint";
+import { MediaSpool } from "./media-spool";
 import { eventDiagnostics } from "../core/event/bus";
 import { QQ_RUNTIME_API_SUPPORT, validateInboundMessage, type QqRuntimeConfig, type QqInboundMessageV1, type QqSendRequestV1, type QqMedia, type QqEnvelope, type QqMethod, type QqRequestPayloads, type QqCapabilitySnapshot } from "../contract";
 
@@ -17,7 +18,7 @@ async function freePort(): Promise<number> {
 type Action = { action: string; echo: string; params: Record<string, unknown> };
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
-async function fixture(response?: (action: Action, socket: WebSocket) => boolean, selfId = "10001", onInbound?: (message: QqInboundMessageV1) => Promise<void>, controls: Pick<QqDriverSessionOptions, "sendBudgetMs" | "sendDelayMs" | "actionTimeoutMs" | "mediaTransfer" | "normalizationBudgetMs" | "onDiagnostic" | "onEventDiagnostic" | "onConnectionReset" | "onCapabilities"> = {}) {
+async function fixture(response?: (action: Action, socket: WebSocket) => boolean, selfId = "10001", onInbound?: (message: QqInboundMessageV1) => Promise<void>, controls: Pick<QqDriverSessionOptions, "sendBudgetMs" | "sendDelayMs" | "actionTimeoutMs" | "mediaTransfer" | "normalizationBudgetMs" | "onDiagnostic" | "onEventDiagnostic" | "onConnectionReset" | "onCapabilities" | "confirmMediaRelease"> = {}) {
   const inbound: QqInboundMessageV1[] = [];
   const config: QqRuntimeConfig = { configRevision: 3, listen: { host: "127.0.0.1", port: await freePort() },
     expectedSelfId: "10001", allowedPrivateUserIds: ["10002"], allowedGroupIds: ["20001"], groupRequireMention: true };
@@ -394,6 +395,16 @@ function uploadPart(f: Awaited<ReturnType<typeof mediaFixture>>, request: QqSend
 }
 
 describe('NapCat media session', () => {
+  it.each([true, false])('reports unconfirmed spool cleanup according to the negotiated release policy (%s)', async confirmMediaRelease => {
+    const f = await fixture(napcatFake(), '10001', undefined, { mediaTransfer: 'chunked-v1', confirmMediaRelease });
+    await vi.waitFor(() => expect(f.session.getCapabilities().backend.napcatStream).toBe(true));
+    const release = vi.spyOn(MediaSpool.prototype, 'release').mockReturnValueOnce(false);
+    try {
+      const cleanup = () => f.session.mediaRelease({ connectionEpoch: 1, mediaId: 'fixture' });
+      if (confirmMediaRelease) expect(cleanup).toThrow('Media cleanup incomplete');
+      else expect(cleanup()).toEqual({});
+    } finally { release.mockRestore(); }
+  });
   it("keeps legacy public diagnostic codes and single-argument capability callbacks", async () => {
     const snapshots: QqCapabilitySnapshot[] = [];
     const legacyCodes: ("transport" | "handshake" | "event" | "overloaded")[] = [];

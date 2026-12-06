@@ -145,7 +145,7 @@ export class MediaSpool {
     entry.claimed = true;
     return { size: entry.size, read: (offset) => this.readEntry(this.get(media.mediaId, binding.connectionEpoch), offset, MEDIA_LIMITS.chunkBytes) };
   }
-  release(epoch: number, mediaId: string): void { this.get(mediaId, epoch); this.remove(mediaId); }
+  release(epoch: number, mediaId: string): boolean { this.get(mediaId, epoch); this.remove(mediaId); return !this.entries.has(mediaId); }
   private remove(id: string): void {
     const entry = this.entries.get(id); if (!entry) return;
     if (entry.fd >= 0) { try { closeSync(entry.fd); } catch { /* Cleanup must never crash a timer or disconnect. */ } entry.fd = -1; }

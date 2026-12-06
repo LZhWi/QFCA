@@ -36,6 +36,8 @@ export interface QqSessionOptions {
 
 /** Internal driver wiring. Public session callbacks retain their IPC 1.0 library signatures. */
 export interface QqDriverSessionOptions extends QqSessionOptions {
+  /** API 1.1 must not report success for a release that still owns spool data. */
+  confirmMediaRelease?: boolean;
   /** Optional typed non-chat notification from a trusted driver/session. */
   onDriverNotice?: (notice: import("../contract").QqDriverNotice, connectionEpoch: number) => void;
   /** Replaces the legacy capability callback for media probe results when the bus is connected. */
@@ -273,7 +275,10 @@ export class QqOneBotSession {
   }
   mediaRelease(value: QqMediaRelease): Record<string, never> {
     if (!validateMediaRelease(value)) throw new Error("Invalid media request");
-    this.checkMediaEpoch(value.connectionEpoch); this.spool.release(value.connectionEpoch, value.mediaId); return {};
+    this.checkMediaEpoch(value.connectionEpoch);
+    const released = this.spool.release(value.connectionEpoch, value.mediaId);
+    if (this.options.confirmMediaRelease && !released) throw new Error("Media cleanup incomplete");
+    return {};
   }
   send(value: unknown): Promise<QqSendResultV1> {
     if (!validateSendRequest(value)) return Promise.reject(new Error("Invalid QQ send request"));
