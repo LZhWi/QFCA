@@ -4,8 +4,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import { QqOneBotSession, TEXT_CAPABILITIES, type QqSessionOptions, type QqDriverSessionOptions } from "./session";
 import { QqProtocolEndpoint } from "./endpoint";
+import { MediaSpool } from "./media-spool";
 import { eventDiagnostics } from "../core/event/bus";
-import { validateInboundMessage, type QqRuntimeConfig, type QqInboundMessageV1, type QqSendRequestV1, type QqMedia, type QqEnvelope, type QqMethod, type QqRequestPayloads, type QqCapabilitySnapshot } from "../contract";
+import { QQ_RUNTIME_API_SUPPORT, validateInboundMessage, type QqRuntimeConfig, type QqInboundMessageV1, type QqSendRequestV1, type QqMedia, type QqEnvelope, type QqMethod, type QqRequestPayloads, type QqCapabilitySnapshot } from "../contract";
 
 async function freePort(): Promise<number> {
   const server = createServer();
@@ -17,7 +18,7 @@ async function freePort(): Promise<number> {
 type Action = { action: string; echo: string; params: Record<string, unknown> };
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
-async function fixture(response?: (action: Action, socket: WebSocket) => boolean, selfId = "10001", onInbound?: (message: QqInboundMessageV1) => Promise<void>, controls: Pick<QqDriverSessionOptions, "sendBudgetMs" | "sendDelayMs" | "actionTimeoutMs" | "mediaTransfer" | "normalizationBudgetMs" | "onDiagnostic" | "onEventDiagnostic" | "onConnectionReset" | "onCapabilities"> = {}) {
+async function fixture(response?: (action: Action, socket: WebSocket) => boolean, selfId = "10001", onInbound?: (message: QqInboundMessageV1) => Promise<void>, controls: Pick<QqDriverSessionOptions, "sendBudgetMs" | "sendDelayMs" | "actionTimeoutMs" | "mediaTransfer" | "normalizationBudgetMs" | "onDiagnostic" | "onEventDiagnostic" | "onConnectionReset" | "onCapabilities" | "confirmMediaRelease"> = {}) {
   const inbound: QqInboundMessageV1[] = [];
   const config: QqRuntimeConfig = { configRevision: 3, listen: { host: "127.0.0.1", port: await freePort() },
     expectedSelfId: "10001", allowedPrivateUserIds: ["10002"], allowedGroupIds: ["20001"], groupRequireMention: true };
@@ -97,6 +98,17 @@ describe("QqOneBotSession", () => {
     await vi.waitFor(() => expect(f.inbound.map(m => m.backendMessageId)).toEqual(["5001", "5002"]));
     expect(report).toHaveBeenCalledWith("duplicate");
   });
+  it("does not consume business identity when a delivery fails before ownership transfer", async () => {
+    const deliver = vi.fn<() => Promise<void>>().mockRejectedValueOnce(new Error("fixture delivery failed")).mockResolvedValue();
+    const f = await fixture(undefined, "10001", deliver);
+    f.socket.send(JSON.stringify(f.message()));
+    await vi.waitFor(() => expect(deliver).toHaveBeenCalledOnce());
+    f.socket.send(JSON.stringify(f.message()));
+    f.socket.send(JSON.stringify(f.message()));
+    f.socket.send(JSON.stringify(f.message({ message_id: 5002 })));
+    await vi.waitFor(() => expect(f.inbound.map(m => m.backendMessageId)).toEqual(["5001", "5001", "5002"]));
+    expect(deliver).toHaveBeenCalledTimes(3);
+  });
   it("delivers an ordinary plain message from the simulated backend", async () => {
     const f = await fixture();
     f.socket.send(JSON.stringify(f.message({ message: "普通文本 🌸" })));
@@ -122,6 +134,63 @@ describe("QqOneBotSession", () => {
     const other = await f.connect("99999");
     await vi.waitFor(() => expect(other.readyState).toBe(WebSocket.CLOSED));
     expect(f.session.getStatus().phase).toBe("waiting-backend");
+  });
+  it("reports unavailable until replacement account verification completes and preserves unsent operation IDs", async () => {
+    const port = await freePort();
+    const output: QqEnvelope[] = [];
+    const endpoint = new QqProtocolEndpoint(value => output.push(value));
+    cleanups.push(() => endpoint.close());
+    let seq = 0;
+    const request = async <K extends QqMethod>(method: K, payload: QqRequestPayloads[K], minor = 1) => {
+      const requestId = "r" + ++seq;
+      expect(await endpoint.receive({ kind: "request", apiVersion: { major: 1, minor }, instanceId: "reconnect", runtimeEpoch: 9,
+        requestId, method, payload })).toBe(true);
+      return output.find(value => value.kind === "response" && value.responseTo === requestId);
+    };
+    const binding = { driverId: "onebot", accountId: "10001" };
+    await request("hello", {}, 0);
+    await request("hello", { hostApiSupport: QQ_RUNTIME_API_SUPPORT }, 0);
+    await request("initialize", { config: { configRevision: 1, listen: { host: "127.0.0.1", port }, expectedSelfId: "10001",
+      allowedPrivateUserIds: ["10002"], allowedGroupIds: [], groupRequireMention: true }, credentials: { accessToken: "test-secret" }, driverBindings: [binding] });
+    await request("start", {});
+    const sends: Action[] = [];
+    let finishLogin: (() => void) | undefined;
+    const connect = async (holdLogin = false) => {
+      const peer = new WebSocket(`ws://127.0.0.1:${port}/onebot/v11/ws`, { headers: { Authorization: "Bearer test-secret", "X-Self-ID": "10001" } });
+      cleanups.push(async () => { peer.terminate(); });
+      peer.on("message", raw => {
+        const action = JSON.parse(raw.toString()) as Action;
+        const respond = (data: unknown) => peer.send(JSON.stringify({ status: "ok", retcode: 0, echo: action.echo, data }));
+        if (action.action === "get_login_info") {
+          if (holdLogin) finishLogin = () => respond({ user_id: "10001" });
+          else respond({ user_id: "10001" });
+        } else { sends.push(action); respond({ message_id: 20 }); }
+      });
+      await new Promise<void>((resolve, reject) => { peer.once("open", resolve); peer.once("error", reject); });
+    };
+    await connect();
+    await vi.waitFor(() => expect(output).toContainEqual(expect.objectContaining({ event: "status", payload: { phase: "running", selfId: "10001", connectionEpoch: 1 } })));
+    const before = output.length;
+    await connect(true);
+    await vi.waitFor(() => expect(finishLogin).toBeDefined());
+    expect(output.slice(before)).toContainEqual(expect.objectContaining({ event: "status", payload: { phase: "waiting-backend" } }));
+    const status = await request("getDriverStatus", binding);
+    expect(status).toMatchObject({ ok: true, payload: { ...binding, available: false } });
+    expect(status).not.toHaveProperty("payload.connectionEpoch");
+    expect(await request("getCapabilities", binding)).toMatchObject({ ok: true, payload: { capabilities: [
+      { id: "messaging", available: false }, { id: "media", available: false }] } });
+    const input: QqSendRequestV1 = { operationId: "reconnect-op", runtimeEpoch: 9, connectionEpoch: 1, selfId: "10001",
+      conversation: { type: "private", peerId: "10002" }, parts: [{ kind: "text", text: "hello" }] };
+    const invoke = (send: QqSendRequestV1) => request("invoke", { ...binding, capabilityId: "messaging", capabilityVersion: 1, operation: "send", input: send });
+    expect(await invoke(input)).toMatchObject({ ok: true, payload: { ok: false, error: { code: "unavailable" } } });
+    expect(await request("send", input)).toMatchObject({ ok: true, payload: { outcome: "failed", parts: [{ errorCode: "backend-unavailable" }] } });
+    expect(sends).toHaveLength(0);
+    finishLogin!();
+    await vi.waitFor(() => expect(output).toContainEqual(expect.objectContaining({ event: "status", payload: { phase: "running", selfId: "10001", connectionEpoch: 2 } })));
+    expect(await request("getDriverStatus", binding)).toMatchObject({ ok: true, payload: { available: true, connectionEpoch: 2 } });
+    expect(await request("getCapabilities", binding)).toMatchObject({ ok: true, payload: { capabilities: [{ id: "messaging", available: true }, { id: "media", available: false }] } });
+    expect(await invoke({ ...input, connectionEpoch: 2 })).toMatchObject({ ok: true, payload: { ok: true, value: { outcome: "sent" } } });
+    expect(sends).toHaveLength(1);
   });
   it("sends only explicitly allowed targets and rejects old epochs and operation replays", async () => {
     const f = await fixture();
@@ -326,6 +395,16 @@ function uploadPart(f: Awaited<ReturnType<typeof mediaFixture>>, request: QqSend
 }
 
 describe('NapCat media session', () => {
+  it.each([true, false])('reports unconfirmed spool cleanup according to the negotiated release policy (%s)', async confirmMediaRelease => {
+    const f = await fixture(napcatFake(), '10001', undefined, { mediaTransfer: 'chunked-v1', confirmMediaRelease });
+    await vi.waitFor(() => expect(f.session.getCapabilities().backend.napcatStream).toBe(true));
+    const release = vi.spyOn(MediaSpool.prototype, 'release').mockReturnValueOnce(false);
+    try {
+      const cleanup = () => f.session.mediaRelease({ connectionEpoch: 1, mediaId: 'fixture' });
+      if (confirmMediaRelease) expect(cleanup).toThrow('Media cleanup incomplete');
+      else expect(cleanup()).toEqual({});
+    } finally { release.mockRestore(); }
+  });
   it("keeps legacy public diagnostic codes and single-argument capability callbacks", async () => {
     const snapshots: QqCapabilitySnapshot[] = [];
     const legacyCodes: ("transport" | "handshake" | "event" | "overloaded")[] = [];

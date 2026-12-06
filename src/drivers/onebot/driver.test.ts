@@ -2,9 +2,9 @@ import { describe, expect, it, vi } from "vitest";
 import { DriverManager } from "../../core/driver/manager";
 import type { Driver } from "../../core/driver/types";
 import { OperationRouter } from "../../core/capability/router";
-import { TEXT_CAPABILITIES, type QqSessionOptions } from "../../runtime/session";
+import { TEXT_CAPABILITIES, type QqDriverSessionOptions, type QqSessionOptions } from "../../runtime/session";
 import { legacyStatus, OneBotDriver, type OneBotEvent } from "./driver";
-import { EventBus } from "../../core/event/bus";
+import { EventBus, eventDiagnostics } from "../../core/event/bus";
 import type { QqBackendStatus, QqCapabilitySnapshot, QqRequestPayloads } from "../../contract";
 
 const config: QqSessionOptions["config"] = { configRevision: 1, listen: { host: "127.0.0.1", port: 3001 },
@@ -29,6 +29,32 @@ function fixture(options: Partial<QqSessionOptions> = {}) {
 }
 
 describe("OneBot capability adapter", () => {
+  it("isolates a synchronous optional notice dispatch failure without losing the following status", async () => {
+    let session!: QqDriverSessionOptions;
+    const dispatch = vi.fn((event: OneBotEvent) => {
+      if (event.event === "driver.notice") throw new Error("fixture dispatch failure");
+      return "handled" as const;
+    });
+    const events = new EventBus<OneBotEvent>(dispatch).register("onebot", config.expectedSelfId);
+    const driver = new OneBotDriver({ config, accessToken: "synthetic", runtimeEpoch: 1 }, events, options => {
+      session = options;
+      return { start: async () => ({ phase: "waiting-backend" }), stop: async () => {}, quiesce: () => {}, send: vi.fn() };
+    });
+    const diagnostic = vi.fn();
+    eventDiagnostics.subscribe(diagnostic);
+    try {
+      await driver.start();
+      session.onStatus!({ phase: "running", selfId: config.expectedSelfId, connectionEpoch: 1 });
+      expect(() => {
+        session.onDriverNotice!({ code: "degraded" }, 1);
+        session.onStatus!({ phase: "waiting-backend" });
+      }).not.toThrow();
+      expect(legacyStatus(driver.getStatus()!)).toEqual({ phase: "waiting-backend" });
+      expect(dispatch).toHaveBeenLastCalledWith(expect.objectContaining({ event: "account.status.changed", payload: { phase: "waiting-backend" } }), expect.any(String));
+      expect(diagnostic).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ reason: "dispatch-failed", policy: "best-effort", driverId: "onebot" }), "qfca.events");
+    } finally { eventDiagnostics.unsubscribe(diagnostic); await driver.stop(); }
+  });
+
   it("maps legacy status, connection and media probe updates into independent capability flags", async () => {
     const manager = new DriverManager(), router = new OperationRouter(manager);
     const f = fixture({ mediaTransfer: "chunked-v1" });

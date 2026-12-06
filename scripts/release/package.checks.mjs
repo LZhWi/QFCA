@@ -66,6 +66,22 @@ test('canonical transport rejects hidden fields, duplicate keys, malformed base6
   const large = createCandidate(plan, new Map([[ENTRY, Buffer.alloc(2 * 1024 * 1024, 3)]]));
   assert.equal(decodeUnsigned(encodeUnsigned(large)).files.get(ENTRY).length, 2 * 1024 * 1024);
 });
+test('round-trips canonical API 1.0 candidates without rewriting the manifest', () => {
+  const modern = minimal();
+  const transport = JSON.parse(encodeUnsigned(modern));
+  const oldManifest = { ...JSON.parse(modern.manifest), apiSupport: { major: 1, minMinor: 0, maxMinor: 0 } };
+  const oldBytes = Buffer.from(JSON.stringify(oldManifest));
+  const legacy = Buffer.from(JSON.stringify({ ...transport, manifest: oldBytes.toString('base64') }));
+  const decoded = decodeUnsigned(legacy);
+  assert.ok(decoded.manifest.equals(oldBytes));
+  assert.ok(encodeUnsigned(decoded).equals(legacy));
+  assert.equal(rehearse(decoded).manifestSha256, digest(oldBytes));
+  for (const apiSupport of [{ major: 1, minMinor: 0, maxMinor: 2 }, { major: 1, minMinor: 1, maxMinor: 1 },
+    { major: 2, minMinor: 0, maxMinor: 0 }, { ...oldManifest.apiSupport, extra: true }]) {
+    const bad = Buffer.from(JSON.stringify({ ...transport, manifest: Buffer.from(JSON.stringify({ ...oldManifest, apiSupport })).toString('base64') }));
+    assert.throws(() => decodeUnsigned(bad), /invalid-candidate/);
+  }
+});
 test('clean compiler and offline lock install produce byte-identical payload and explicit coherent versions', () => {
   const first = built(), second = buildCandidate(plan, options);
   assert.ok(encodeUnsigned(first).equals(encodeUnsigned(second)));

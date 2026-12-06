@@ -1,6 +1,11 @@
 import { createHash } from 'node:crypto';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as fs from 'node:fs';
 import { MediaSpool, MEDIA_LIMITS, decodeChunk, recoverStaleSpools, isPrivateSpoolDirectory, type UploadBinding } from './media-spool';
+vi.mock('node:fs', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return { ...actual, unlinkSync: vi.fn(actual.unlinkSync) };
+});
 const spools: MediaSpool[] = [];
 afterEach(() => { for (const spool of spools.splice(0)) spool.dispose(); });
 function fixture(now?: () => number) { const spool = new MediaSpool(now); spools.push(spool); return spool; }
@@ -27,7 +32,15 @@ describe('MediaSpool', () => {
     expect(() => spool.claim(b, { kind: 'file', mediaId, size: 999 })).toThrow();
     expect(spool.claim(b, { kind: 'file', mediaId }).read(0).data).toBe(bytes.toString('base64'));
     expect(() => spool.claim(b, { kind: 'file', mediaId })).toThrow();
-    spool.release(1, mediaId); expect(() => spool.release(1, mediaId)).toThrow();
+    expect(spool.release(1, mediaId)).toBe(true); expect(() => spool.release(1, mediaId)).toThrow();
+  });
+  it('does not confirm a release when local deletion fails, then reclaims on the next sweep', () => {
+    const spool = fixture(); const { mediaId } = spool.begin(binding());
+    const unlink = vi.mocked(fs.unlinkSync).mockImplementationOnce(() => { throw Object.assign(new Error('fixture deletion failure'), { code: 'EACCES' }); });
+    try { expect(spool.release(1, mediaId)).toBe(false); }
+    finally { unlink.mockRestore(); }
+    spool.sweep();
+    expect(() => spool.release(1, mediaId)).toThrow();
   });
   it.each(['a===', 'aA', 'aA==\n', 'aB==', Buffer.alloc(65537).toString('base64'), ''])('rejects noncanonical or oversized chunk', (data) => { expect(() => decodeChunk(data)).toThrow(); });
   it('revokes transfers on bad offset, excess bytes, duplicate final chunk and hash mismatch', () => {
