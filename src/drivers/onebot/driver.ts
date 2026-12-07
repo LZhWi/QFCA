@@ -13,7 +13,7 @@ export type OneBotEvent = QfcaEvent<{
   "driver.capabilities.changed": QqCapabilitySnapshot;
   "driver.notice": QqDriverNotice;
 }>;
-type DriverOptions = Omit<QqDriverSessionOptions, "onInbound" | "onStatus" | "onCapabilities" | "onMediaCapabilities" | "onConnectionReset" | "onDriverNotice" | "onInboundMediaRevoked">;
+type DriverOptions = Omit<QqDriverSessionOptions, "onInbound" | "onStatus" | "onCapabilities" | "onMediaCapabilities" | "onConnectionReset" | "onDriverNotice" | "onInboundMediaReclaimed">;
 
 type Session = Pick<QqOneBotSession, "start" | "stop" | "quiesce" | "send">
   & Partial<Pick<QqOneBotSession, "getStatus" | "getCapabilities" | "mediaBeginUpload" | "mediaWrite" | "mediaRead" | "mediaRelease">>;
@@ -61,7 +61,7 @@ export class OneBotDriver implements Driver {
         connectionEpoch: epoch, payload: capabilities }, "control");
     };
     this.session = factory({ ...options,
-      ...(options.confirmMediaRelease ? { onInboundMediaRevoked: (eventId: string) => events.releaseEvent(eventId) } : {}),
+      ...(options.confirmMediaRelease ? { onInboundMediaReclaimed: (eventId: string) => events.releaseEvent(eventId) } : {}),
       onDriverNotice: (notice, connectionEpoch) => {
       try {
         void events.publish({ ...source, eventId: randomUUID(), event: "driver.notice", timestamp: Date.now(), connectionEpoch, payload: notice }, "best-effort").catch(() => undefined);
