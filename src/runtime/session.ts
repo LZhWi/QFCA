@@ -45,6 +45,8 @@ export interface QqDriverSessionOptions extends QqSessionOptions {
   onEventDiagnostic?: (code: "stale" | "duplicate") => void;
   /** Invoked synchronously before old connection work is discarded. */
   onConnectionReset?: () => void;
+  /** API 1.1 only: settle a dispatched media delivery after confirmed compensating cleanup. */
+  onInboundMediaReclaimed?: (eventId: string) => void;
 }
 
 /** No settings files, Electron, plugin SDK, sessions, workspace, LLM or storage access. */
@@ -64,7 +66,11 @@ export class QqOneBotSession {
   private queuedSends = 0;
   private seen = new Map<string, number>();
   private operations = new Set<string>();
-  private readonly spool = new MediaSpool();
+  private pendingInboundMedia?: {
+    eventId: string; connectionEpoch: number; revoked: boolean;
+    unrequested: Set<string>; releaseFailed: boolean;
+  };
+  private readonly spool = new MediaSpool(undefined, () => this.settleReclaimedInboundMedia());
   private capabilities = structuredClone(TEXT_CAPABILITIES);
   private mediaProbe: Promise<void> | null = null;
 
@@ -150,6 +156,7 @@ export class QqOneBotSession {
     } catch { /* Diagnostics must not interrupt session cleanup or delivery. */ }
   }
   private invalidateConnection(): void {
+    if (this.pendingInboundMedia) this.pendingInboundMedia.revoked = true;
     try {
       const result = this.options.onConnectionReset?.();
       if (result !== undefined) void Promise.resolve(result).catch(() => this.reportDiagnostic("event"));
@@ -158,6 +165,17 @@ export class QqOneBotSession {
       work.discard();
       this.reportDiagnostic("stale");
     }
+  }
+  private settleReclaimedInboundMedia(): void {
+    const pending = this.pendingInboundMedia;
+    if (!pending) return;
+    // Online compensation requires a failed release and an explicit release
+    // request for every exposed attachment. Expiration alone cannot settle it.
+    if (!pending.revoked && (!pending.releaseFailed || pending.unrequested.size !== 0)) return;
+    if (this.spool.hasInbound(pending.connectionEpoch, pending.eventId)) return;
+    this.pendingInboundMedia = undefined;
+    try { this.options.onInboundMediaReclaimed?.(pending.eventId); }
+    catch { this.reportDiagnostic("event"); }
   }
   stop(): Promise<void> {
     // Invalidate work immediately, even if start() is still awaiting bind.
@@ -226,7 +244,12 @@ export class QqOneBotSession {
           this.reportDiagnostic("stale"); return;
         }
         const expires = Date.now() + 10 * 60_000;
-        await this.options.onInbound(message);
+        const pending = this.options.onInboundMediaReclaimed && message.attachments?.length
+          ? { eventId: message.eventId, connectionEpoch: epoch, revoked: false,
+            unrequested: new Set(message.attachments.map(media => media.mediaId)), releaseFailed: false } : undefined;
+        if (pending) this.pendingInboundMedia = pending;
+        try { await this.options.onInbound(message); }
+        finally { if (pending && this.pendingInboundMedia === pending) this.pendingInboundMedia = undefined; }
         delivered = true;
         // Receives are serial. Commit the identity only after delivery owns the
         // event, and never reinsert an old generation's ID after stop/restart.
@@ -241,7 +264,8 @@ export class QqOneBotSession {
       }
     };
     // The socket admits at most 64 events. A reconnect discards its predecessor's
-    // waiting entries immediately, while the one already dispatched still owns its ACK.
+    // waiting entries immediately. A dispatched delivery retains its ACK unless
+    // the 1.1 media-revocation path has confirmed its resources were reclaimed.
     return new Promise<void>((resolve, reject) => {
       const run = () => {
         this.receiving = true;
@@ -276,7 +300,11 @@ export class QqOneBotSession {
   mediaRelease(value: QqMediaRelease): Record<string, never> {
     if (!validateMediaRelease(value)) throw new Error("Invalid media request");
     this.checkMediaEpoch(value.connectionEpoch);
+    const pending = this.pendingInboundMedia;
     const released = this.spool.release(value.connectionEpoch, value.mediaId);
+    if (pending && this.pendingInboundMedia === pending && pending.connectionEpoch === value.connectionEpoch
+      && pending.unrequested.delete(value.mediaId)) pending.releaseFailed ||= !released;
+    this.settleReclaimedInboundMedia();
     if (this.options.confirmMediaRelease && !released) throw new Error("Media cleanup incomplete");
     return {};
   }

@@ -36,6 +36,26 @@ const msg = (connectionEpoch: number): QqInboundMessageV1 => ({ eventId: "same-e
   connectionEpoch, configRevision: 1, conversation: { type: "private", peerId: "30000" }, senderId: "30000", timestampMs: 10, text: "hi" });
 const ack = (d: QqDriverDelivery) => ({ deliveryId: d.deliveryId, outcome: "accepted" });
 describe("QFCA negotiated API 1.1 IPC", () => {
+  it("settles a driver-confirmed revoked media delivery without acknowledging any subsequent event", async () => {
+    const p = setup();
+    try {
+      await p.init();
+      const old = p.session.onInbound({ ...msg(1), attachments: [{ kind: "file", mediaId: "fixture", size: 1 }] });
+      const oldDelivery = p.delivery();
+      p.session.onConnectionReset!();
+      p.session.onInboundMediaReclaimed!(oldDelivery.eventId);
+      await old;
+      p.session.onStatus!({ phase: "running", selfId: "10000", connectionEpoch: 2 });
+      let settled = false;
+      const next = Promise.resolve(p.session.onInbound({ ...msg(2), eventId: "next-event" })).then(() => { settled = true; });
+      const current = p.delivery();
+      p.session.onInboundMediaReclaimed!(oldDelivery.eventId);
+      await p.request("ackDelivery", ack(oldDelivery));
+      expect(settled).toBe(false);
+      await p.request("ackDelivery", ack(current)); await next;
+      expect(settled).toBe(true);
+    } finally { await p.endpoint.close(); }
+  });
   it("completes a delivery ACK admission synchronously and accounts for media cleanup separately", async () => {
     const p = setup();
     try {
@@ -72,6 +92,7 @@ describe("QFCA negotiated API 1.1 IPC", () => {
       expect(await p.request("listDrivers", {})).toBe(false);
       await p.request("initialize", configuration, 0);
       expect(p.session.confirmMediaRelease).toBe(false);
+      expect(p.session.onInboundMediaReclaimed).toBeUndefined();
       expect(await p.request("hello", { hostApiSupport: QQ_RUNTIME_API_SUPPORT }, 0)).toBe(false);
       await p.request("start", {}, 0);
       const delivered = p.session.onInbound(msg(1));

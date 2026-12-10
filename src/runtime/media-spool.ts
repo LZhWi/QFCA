@@ -67,7 +67,12 @@ export class MediaSpool {
   private directory?: string;
   private reserved = 0;
   private timer?: NodeJS.Timeout;
-  constructor(private readonly now = Date.now) {}
+  constructor(private readonly now = Date.now, private readonly onReclaimed?: () => void) {}
+  /** Retained entries (including failed deletes) still own their spool resources. */
+  hasInbound(epoch: number, eventId: string): boolean {
+    for (const entry of this.entries.values()) if (entry.epoch === epoch && entry.eventId === eventId) return true;
+    return false;
+  }
   private allocate(epoch: number, media: Omit<QqMedia, 'mediaId'> & { size: number }): [string, Entry] {
     this.sweep();
     if (!Number.isSafeInteger(media.size) || media.size < 1 || media.size > MEDIA_LIMITS.fileBytes || this.reserved + media.size > MEDIA_LIMITS.totalBytes || this.entries.size >= MEDIA_LIMITS.handles) throw new Error('Media capacity exceeded');
@@ -153,7 +158,7 @@ export class MediaSpool {
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { entry.expires = 0; return; } }
     this.entries.delete(id); this.reserved -= entry.size;
   }
-  sweep(): void { for (const [id, entry] of this.entries) if (entry.expires <= this.now()) this.remove(id); }
-  revoke(): void { clearInterval(this.timer); this.timer = undefined; for (const id of this.entries.keys()) this.remove(id); if (this.directory && this.entries.size === 0) { try { try { unlinkSync(join(this.directory, OWNER_MARKER)); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; } rmdirSync(this.directory); this.directory = undefined; } catch { /* Retry next revoke; never touch another directory. */ } } if (this.entries.size) { this.timer = setInterval(() => this.sweep(), 1000); this.timer.unref(); } }
+  sweep(): void { for (const [id, entry] of this.entries) if (entry.expires <= this.now()) this.remove(id); this.onReclaimed?.(); }
+  revoke(): void { clearInterval(this.timer); this.timer = undefined; for (const id of this.entries.keys()) this.remove(id); if (this.directory && this.entries.size === 0) { try { try { unlinkSync(join(this.directory, OWNER_MARKER)); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; } rmdirSync(this.directory); this.directory = undefined; } catch { /* Retry next revoke; never touch another directory. */ } } if (this.entries.size) { this.timer = setInterval(() => this.sweep(), 1000); this.timer.unref(); } this.onReclaimed?.(); }
   dispose(): void { this.revoke(); }
 }

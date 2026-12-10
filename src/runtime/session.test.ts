@@ -18,7 +18,7 @@ async function freePort(): Promise<number> {
 type Action = { action: string; echo: string; params: Record<string, unknown> };
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
-async function fixture(response?: (action: Action, socket: WebSocket) => boolean, selfId = "10001", onInbound?: (message: QqInboundMessageV1) => Promise<void>, controls: Pick<QqDriverSessionOptions, "sendBudgetMs" | "sendDelayMs" | "actionTimeoutMs" | "mediaTransfer" | "normalizationBudgetMs" | "onDiagnostic" | "onEventDiagnostic" | "onConnectionReset" | "onCapabilities" | "confirmMediaRelease"> = {}) {
+async function fixture(response?: (action: Action, socket: WebSocket) => boolean, selfId = "10001", onInbound?: (message: QqInboundMessageV1) => Promise<void>, controls: Pick<QqDriverSessionOptions, "sendBudgetMs" | "sendDelayMs" | "actionTimeoutMs" | "mediaTransfer" | "normalizationBudgetMs" | "onDiagnostic" | "onEventDiagnostic" | "onConnectionReset" | "onCapabilities" | "confirmMediaRelease" | "onInboundMediaReclaimed"> = {}) {
   const inbound: QqInboundMessageV1[] = [];
   const config: QqRuntimeConfig = { configRevision: 3, listen: { host: "127.0.0.1", port: await freePort() },
     expectedSelfId: "10001", allowedPrivateUserIds: ["10002"], allowedGroupIds: ["20001"], groupRequireMention: true };
@@ -395,6 +395,38 @@ function uploadPart(f: Awaited<ReturnType<typeof mediaFixture>>, request: QqSend
 }
 
 describe('NapCat media session', () => {
+  it.each(['ordinary', 'all-requested', 'unrequested'] as const)('settles reclaimed online media only for a failed, fully requested release (%s)', async mode => {
+    let finish!: () => void;
+    const held = new Promise<void>(resolve => { finish = resolve; });
+    const reclaimed = vi.fn();
+    const f = await fixture(napcatFake(), '10001', () => held, {
+      mediaTransfer: 'chunked-v1', confirmMediaRelease: true, onInboundMediaReclaimed: reclaimed,
+    });
+    try {
+      await vi.waitFor(() => expect(f.session.getCapabilities().backend.napcatStream).toBe(true));
+      f.socket.send(JSON.stringify(f.message({ message: ['first', 'second'].map(file => ({ type: 'image', data: { file } })) })));
+      await vi.waitFor(() => expect(f.inbound[0]?.attachments).toHaveLength(2));
+      const [first, second] = f.inbound[0].attachments!;
+      const spool = Reflect.get(f.session, 'spool') as MediaSpool;
+      if (mode === 'ordinary') {
+        f.session.mediaRelease({ connectionEpoch: 1, mediaId: first.mediaId });
+        f.session.mediaRelease({ connectionEpoch: 1, mediaId: second.mediaId });
+      } else {
+        const release = vi.spyOn(MediaSpool.prototype, 'release').mockReturnValueOnce(false);
+        try { expect(() => f.session.mediaRelease({ connectionEpoch: 1, mediaId: first.mediaId })).toThrow('Media cleanup incomplete'); }
+        finally { release.mockRestore(); }
+        // Confirming the first handle alone cannot settle while the second remains.
+        spool.release(1, first.mediaId); spool.sweep();
+        expect(reclaimed).not.toHaveBeenCalled();
+        if (mode === 'all-requested') f.session.mediaRelease({ connectionEpoch: 1, mediaId: second.mediaId });
+        else spool.release(1, second.mediaId);
+      }
+      spool.sweep();
+      if (mode === 'all-requested') expect(reclaimed).toHaveBeenCalledExactlyOnceWith(f.inbound[0].eventId);
+      else expect(reclaimed).not.toHaveBeenCalled();
+      expect(f.session.getStatus()).toMatchObject({ phase: 'running', connectionEpoch: 1 });
+    } finally { finish(); }
+  });
   it.each([true, false])('reports unconfirmed spool cleanup according to the negotiated release policy (%s)', async confirmMediaRelease => {
     const f = await fixture(napcatFake(), '10001', undefined, { mediaTransfer: 'chunked-v1', confirmMediaRelease });
     await vi.waitFor(() => expect(f.session.getCapabilities().backend.napcatStream).toBe(true));
