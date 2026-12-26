@@ -7,6 +7,7 @@ import { QQ_RUNTIME_TIMEOUTS, validateDriverDelivery, validateDriverStatus, vali
   type QqSendRequestV1 } from "../../contract";
 import { OperationRouter } from "../../core/capability/router";
 import { DriverManager } from "../../core/driver/manager";
+import { DriverUnavailableError } from "../../core/driver/types";
 import { EventBus } from "../../core/event/bus";
 import { OneBotDriver, type OneBotEvent } from "../onebot/driver";
 import { ONEBOT_WS_PATH } from "../../onebot/onebot-reverse-ws";
@@ -92,6 +93,35 @@ it("rejects a disconnect racing identity confirmation", async () => {
   await expect(f.start()).rejects.toThrow();
   expect(f.manager.getStatus("native")?.available).toBe(false);
   expect(f.backend.stop).toHaveBeenCalledOnce();
+});
+
+it.each(["disconnect", "timeout"])("unblocks a queued stop on %s while identity is pending", async cause => {
+  vi.useFakeTimers();
+  const f = fixture();
+  let confirm!: (identity: { accountId: string }) => void;
+  f.backend.start.mockImplementationOnce(() => new Promise(resolve => { confirm = resolve; }));
+  const results = Promise.allSettled([f.start(), f.stop()]);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.backend.start).toHaveBeenCalledOnce();
+  expect(f.backend.stop).not.toHaveBeenCalled();
+
+  if (cause === "disconnect") f.backend.disconnect!();
+  await vi.advanceTimersByTimeAsync(cause === "disconnect" ? 0 : QQ_RUNTIME_TIMEOUTS.controlMs);
+  expect(f.backend.stop).toHaveBeenCalled();
+  expect(await results).toEqual([
+    { status: "rejected", reason: expect.any(DriverUnavailableError) },
+    { status: "fulfilled", value: undefined },
+  ]);
+  expect(f.backend.message).toBeUndefined();
+  expect(vi.getTimerCount()).toBe(0);
+
+  await f.start();
+  confirm({ accountId: "wrong" });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.manager.getStatus("native")?.details).toMatchObject({ available: true, connectionEpoch: 2 });
+  await f.backend.message!(incoming);
+  expect(f.dispatch).toHaveBeenCalledOnce();
+  await f.stop();
 });
 
 it("maps allowed private text into a valid API 1.1 delivery and deduplicates redelivery", async () => {
