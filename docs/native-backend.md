@@ -8,8 +8,8 @@ QFCA 在进程内通过 `DriverManager` 注册 `NativeDriver`，为 `native` 和
 
 | 方法 | 约定 |
 | --- | --- |
-| `start()` | 返回当前实际登录的 `{ accountId }`。匹配绑定账号才开放消息与发送能力。启动失败或确认期间断线会撤销订阅并停止后端。 |
-| `stop()` | 释放本次启动的资源和待完成的后端调用，支持重复停止。 |
+| `start()` | 返回当前实际登录的 `{ accountId }`。匹配绑定账号才开放消息与发送能力。身份确认沿用 `QQ_RUNTIME_TIMEOUTS.controlMs`（当前为 5 秒）。启动失败、确认超时或确认期间断线时，驱动撤销订阅并调用 `stop()`，忽略迟到的身份结果。 |
+| `stop()` | 支持在 `start()` 尚未返回时取消本次启动，释放资源和待完成的后端调用。清理完成后才返回，支持重复停止。 |
 | `onMessage(listener)` | 提供 `{ accountId, peerId, messageId, text, timestampMs }`。适配器提供已规范化的私聊对端和消息 ID，后者在同一会话内稳定。监听器返回投递处理的 Promise。 |
 | `sendPrivateText(request)` | 接受 `{ operationId, connectionEpoch, peerId, text }`，返回 `{ submissionId }`。后端提交 ID 在同一连接内唯一。 |
 | `onSendReceipt(listener)` | 返回事件携带原始 `operationId` 和 `submissionId`。成功携带 `success: true` 和有效 `messageId`，确定失败携带 `success: false`。 |

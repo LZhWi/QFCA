@@ -50,9 +50,15 @@ export class NativeDriver implements Driver {
   async start() {
     const epoch = ++this.generation;
     this.sessionEpoch = epoch;
+    // The manager queues stop behind start. Roll back even if the backend needs stop to settle start.
+    let interrupt!: () => void;
+    const interrupted = new Promise<void>(resolve => { interrupt = resolve; });
+    const timer = setTimeout(interrupt, QQ_RUNTIME_TIMEOUTS.controlMs);
     try {
       this.unsubscribe.push(this.backend.onDisconnect(() => {
-        if (this.sessionEpoch === epoch) this.disconnect();
+        if (this.sessionEpoch !== epoch) return;
+        this.disconnect();
+        interrupt();
       }));
       this.unsubscribe.push(this.backend.onMessage(async message => {
         if (this.available && this.sessionEpoch === epoch) await this.receive(message, epoch);
@@ -60,7 +66,9 @@ export class NativeDriver implements Driver {
       this.unsubscribe.push(this.backend.onSendReceipt(receipt => {
         if (this.sessionEpoch === epoch) this.receipt(receipt);
       }));
-      const identity = await this.backend.start();
+      if (this.sessionEpoch !== epoch) throw new DriverUnavailableError();
+      const identity = await Promise.race([interrupted, this.backend.start()]);
+      if (!identity) throw new DriverUnavailableError();
       if (identity.accountId !== this.options.expectedAccountId) throw new DriverUnauthorizedError("Native account mismatch");
       if (this.sessionEpoch !== epoch || !this.events.setEpoch(epoch)) throw new DriverUnavailableError();
       this.available = true;
@@ -68,6 +76,8 @@ export class NativeDriver implements Driver {
     } catch (error) {
       await this.stop();
       throw error;
+    } finally {
+      clearTimeout(timer);
     }
   }
 

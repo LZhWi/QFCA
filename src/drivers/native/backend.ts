@@ -23,6 +23,7 @@ export type NativeSendReceipt = { operationId: string; submissionId: string } & 
 export interface NativeBackend {
   /** Reports the actual signed-in identity. Each start has its own listener generation. */
   start(): Promise<{ accountId: string }>;
+  /** May run while start is pending. Cancel that attempt and release its resources before resolving. */
   stop(): Promise<void>;
   /** Acceptance only. The submission ID must be unique for this connection. */
   sendPrivateText(request: NativeSendRequest): Promise<{ submissionId: string }>;
